@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.p8
+coverage/
+.DS_Store
