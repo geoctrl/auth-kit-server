@@ -1,0 +1,69 @@
+# Local dev stack. Host ports come from env so several stacks can run at once:
+#   AUTH_PORT (3100) BACKEND_PORT (3200) PG_PORT (5434)
+# Run with a project name, e.g.: docker compose -p authkit-server up -d
+name: authkit-server
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: authkit
+      POSTGRES_PASSWORD: authkit
+      POSTGRES_DB: authkit
+    ports:
+      - "${PG_PORT:-5434}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U authkit -d authkit"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  fake-backend:
+    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.0}
+    build: .
+    entrypoint: ["bun", "fake-backend/server.ts"]
+    command: []
+    environment:
+      PORT: "3200"
+      AUTH_HOOKS_SECRET: dev-hooks-secret-change-me
+    ports:
+      - "${BACKEND_PORT:-3200}:3200"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3200/health || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  auth:
+    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.0}
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      fake-backend:
+        condition: service_healthy
+    environment:
+      # Dev stack: not production, so http cookies and localhost passkeys work.
+      NODE_ENV: development
+      PORT: "3000"
+      DATABASE_URL: postgres://authkit:authkit@postgres:5432/authkit
+      DATABASE_SCHEMA: better_auth
+      BETTER_AUTH_URL: http://localhost:${AUTH_PORT:-3100}
+      BETTER_AUTH_SECRET: dev-secret-at-least-32-characters-long!!
+      TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-http://localhost:5173,http://localhost:3000}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-http://localhost:${BACKEND_PORT:-3200}}
+      PASSKEY_RP_ID: localhost
+      PASSKEY_RP_NAME: auth-kit dev
+      # https://localhost = what an iOS client reports for rpID localhost; the apk-key-hash is a test value.
+      PASSKEY_ORIGINS: ${PASSKEY_ORIGINS:-http://localhost:${AUTH_PORT:-3100},http://localhost:5173,http://localhost:3000,https://localhost,android:apk-key-hash:authkit-contract-test}
+      AUTH_HOOKS_URL: http://fake-backend:3200/auth-hooks
+      AUTH_HOOKS_SECRET: dev-hooks-secret-change-me
+      EMAIL_TRANSPORT: hook
+      NATIVE_REDIRECT_URLS: ${NATIVE_REDIRECT_URLS:-authkit-dev://auth/callback,https://localhost/native/callback}
+      GOOGLE_CLIENT_IDS: ${GOOGLE_CLIENT_IDS:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      # Generous limits so client test suites don't trip them; production uses the defaults.
+      RATE_LIMIT_EMAIL_MAX: ${RATE_LIMIT_EMAIL_MAX:-1000}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-10000}
+    ports:
+      - "${AUTH_PORT:-3100}:3000"

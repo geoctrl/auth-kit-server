@@ -1,3 +1,151 @@
 # auth-kit server
 
-Bun + Better Auth service for auth-kit. Work in progress.
+The auth service for auth-kit apps: Bun + [Better Auth](https://better-auth.com) **1.7.30** (pinned), Postgres, shipped as the Docker image `auth-kit-server:<version>`. One instance per app. It owns the contract every client builds against (`contract/`).
+
+What it does: email-code sign-in, Apple and Google (native ID token and redirect), passkeys, bearer sessions for native apps, 15-minute ES256 JWTs for the app backend, account linking, account deletion with Apple token revoke, and signed HTTP hooks to the app backend (`can-sign-up`, `user-created`, `send-email`).
+
+## Install
+
+```sh
+bun install
+cp .env.example .env
+docker compose -p authkit-server up -d postgres fake-backend   # or the full stack, below
+bun run migrate
+bun run dev
+```
+
+Requires Bun 1.3.10+ and Docker.
+
+### Image and local stack
+
+```sh
+docker build -t auth-kit-server:0.1.0 .
+docker compose -p authkit-server up -d --wait
+curl localhost:3100/health    # {"ok":true,"version":"0.1.0"}
+```
+
+`compose.yaml` runs `postgres:17`, `auth` (the image) and `fake-backend`. Host ports come from `AUTH_PORT` (3100), `BACKEND_PORT` (3200) and `PG_PORT` (5434), so several stacks can run side by side with different `-p` project names. `AUTH_KIT_IMAGE` picks the image tag.
+
+`fake-backend` implements the three hooks, checks signatures, and has test-only helpers:
+
+| Call                               | What                                                                        |
+| ---------------------------------- | --------------------------------------------------------------------------- |
+| `GET /test/emails?to=<email>`      | emails received, newest first (`{emails:[{type,to,data}]}`), codes included |
+| `POST /test/deny {deny, message?}` | turn the sign-up gate on/off (no body toggles)                              |
+| `POST /test/fail-email {fail}`     | make `send-email` answer 503                                                |
+| `GET /test/users-created?email=`   | `user-created` bodies received                                              |
+| `GET /test/sign-up-checks`         | `can-sign-up` bodies received                                               |
+| `POST /test/reset`                 | clear everything                                                            |
+
+The container runs pending migrations and then serves. `docker run ... auth-kit-server:0.1.0 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
+
+## Configure
+
+All configuration is env. `.env.example` lists every variable with comments. A provider is on only when its variables are set.
+
+| Var                                                                      | Default                     | Notes                                                                                                                           |
+| ------------------------------------------------------------------------ | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`                                                                   | 3000                        |                                                                                                                                 |
+| `DATABASE_URL`                                                           | required                    |                                                                                                                                 |
+| `DATABASE_SCHEMA`                                                        | `better_auth`               | created if missing; app tables stay in `public`                                                                                 |
+| `BETTER_AUTH_URL`                                                        | required                    | public origin of this service (`AUTH_URL`)                                                                                      |
+| `BETTER_AUTH_SECRET`                                                     | required                    | ≥32 chars in production                                                                                                         |
+| `TRUSTED_ORIGINS`                                                        |                             | comma list of web origins; also the CORS allow-list                                                                             |
+| `COOKIE_DOMAIN`                                                          |                             | e.g. `fullplate.app`; turns on cross-subdomain cookies                                                                          |
+| `JWT_ISSUER` / `JWT_AUDIENCE`                                            | `BETTER_AUTH_URL`           |                                                                                                                                 |
+| `PASSKEY_RP_ID` / `PASSKEY_RP_NAME`                                      | host of `BETTER_AUTH_URL`   |                                                                                                                                 |
+| `PASSKEY_ORIGINS`                                                        | origin of `BETTER_AUTH_URL` | comma list; include `https://<rpID>` for iOS and `android:apk-key-hash:<hash>` for Android                                      |
+| `APPLE_SERVICE_ID`, `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY` |                             | all four or none; `.p8` contents, `\n` allowed                                                                                  |
+| `APPLE_BUNDLE_IDS`                                                       |                             | comma list; accepted ID-token audiences and the client id for native code exchange                                              |
+| `APPLE_API_BASE`                                                         | `https://appleid.apple.com` | for tests                                                                                                                       |
+| `GOOGLE_CLIENT_IDS`                                                      |                             | comma list, web first; `GOOGLE_CLIENT_SECRET` for the redirect flow                                                             |
+| `AUTH_HOOKS_URL`, `AUTH_HOOKS_SECRET`                                    |                             | required in production                                                                                                          |
+| `AUTH_HOOKS_TIMEOUT_MS`                                                  | 5000                        |                                                                                                                                 |
+| `EMAIL_TRANSPORT`                                                        | `hook`                      | `console` prints emails (refused in production)                                                                                 |
+| `NATIVE_REDIRECT_URLS`                                                   |                             | allowed app links for the native handoff                                                                                        |
+| `RATE_LIMIT_ENABLED`                                                     | `true`                      | per client IP, stored in Postgres                                                                                               |
+| `RATE_LIMIT_WINDOW` / `RATE_LIMIT_MAX`                                   | 60 / 100                    | all endpoints                                                                                                                   |
+| `RATE_LIMIT_EMAIL_WINDOW` / `RATE_LIMIT_EMAIL_MAX`                       | 60 / 3                      | send-code (and 3× that for sign-in with a code)                                                                                 |
+| `CLIENT_IP_HEADER`                                                       |                             | header a trusted proxy sets (`cf-connecting-ip`, `x-forwarded-for`). Unset = socket address; client-sent IP headers are ignored |
+| `DELETE_ACCOUNT_CONFIRM`                                                 | `none`                      | `email` sends a `delete-account` email instead of deleting at once                                                              |
+| `MIGRATE_ON_START`                                                       | `true`                      |                                                                                                                                 |
+
+The dev compose stack raises the rate limits so client test suites don't trip them.
+
+## Use
+
+Base path `/api/auth` (Better Auth). Full shapes: `contract/openapi.json` (also served at `GET /api/auth/open-api/generate-schema`). The contract notes for clients live in `~/.docs/auth-kit/contract.md`.
+
+### Sessions
+
+- **Native:** every sign-in response has a `set-auth-token` header. Keep it; send `Authorization: Bearer <token>`. 30-day sessions, sliding daily.
+- **Web:** cookies, `HttpOnly; SameSite=Lax`, `Secure` on https, `Domain=COOKIE_DOMAIN` when set.
+- **Backend JWT:** `GET /api/auth/token` → `{token}`. ES256, `kid` header, 15 minutes, keys at `GET /api/auth/jwks`. Claims: exactly `contract/claims.schema.json` (`iss, aud, sub, iat, exp, email, email_verified, name`). `GET /api/auth/get-session` also returns a fresh JWT in a `set-auth-jwt` header.
+
+### CORS
+
+For each origin in `TRUSTED_ORIGINS`, on `/api/auth/*` and `/api/auth-kit/*`: the origin echoed, credentials allowed, `Vary: Origin`, methods `GET, POST, OPTIONS`, headers `Content-Type, Authorization`, `set-auth-token, set-auth-jwt` exposed, and preflight answered. Other origins get no CORS headers.
+
+### Origin header (native clients)
+
+Better Auth checks the `Origin` header only on POSTs that carry a `Cookie` header. Plain bearer calls need none. A native client that echoes a cookie (the passkey challenge cookie `better-auth-passkey`) must also send `Origin`, set to the auth service's own origin (`BETTER_AUTH_URL`, always trusted) or any `TRUSTED_ORIGINS` entry. Without it the call is `403`.
+
+### Passkeys
+
+`GET /passkey/generate-register-options` (signed in) → `POST /passkey/verify-registration {response, name?}`; `GET /passkey/generate-authenticate-options` → `POST /passkey/verify-authentication {response}`. Echo the `better-auth-passkey` cookie from the options call into the verify call, with `Origin` as above. The credential's `clientDataJSON.origin` must be in `PASSKEY_ORIGINS`: `https://<rpID>` from iOS, `android:apk-key-hash:<hash>` from Android, the page origin on the web.
+
+### Apple
+
+- Native: `POST /sign-in/social {provider:"apple", idToken:{token, nonce, user:{name:{firstName,lastName}}}}`. Send the name on the first sign-in; it's saved then, and Apple never sends it again. The nonce may be the raw value or its SHA-256 hex.
+- Then `POST /api/auth-kit/apple/authorization-code {code, clientId?}` (bearer) with the `authorizationCode` from `ASAuthorizationAppleIDCredential`. The server exchanges it for a refresh token so it can revoke it when the account is deleted. `clientId` defaults to the first `APPLE_BUNDLE_IDS` entry. Errors: `401`, `400 INVALID_CODE | ACCOUNT_MISMATCH | ACCOUNT_NOT_FOUND | INVALID_CLIENT_ID`, `404` when Apple is off.
+- The client secret JWT is signed from the `.p8` at startup (150-day lifetime) and re-signed 30 days before it expires.
+- Redirect sign-in (web, Android) stores Apple's refresh token itself.
+
+### Native redirect handoff
+
+Open `GET /api/auth-kit/native/start?provider=<apple|google>&redirect=<app link>` in `ASWebAuthenticationSession` / a Custom Tab. After the provider, the browser lands on `<app link>?token=<one-time token>` (or `?error=<code>`). Swap it with `POST /api/auth/one-time-token/verify {token}` → session and `set-auth-token`. Tokens are single-use and last 3 minutes. `redirect` must match `NATIVE_REDIRECT_URLS` (same scheme and host, path prefix); otherwise `400 INVALID_REDIRECT`.
+
+### Account deletion
+
+`POST /api/auth/delete-user {}` with the session.
+
+- **Default (`DELETE_ACCOUNT_CONFIRM=none`):** deletes at once, no email: `200 {success:true, message:"User deleted"}`. The session must be **less than 1 day old**; otherwise `400 {code:"SESSION_EXPIRED"}`, and the client signs the user in again (any method) and retries.
+- **`DELETE_ACCOUNT_CONFIRM=email`:** sends a `delete-account` email with a link to `/api/auth/delete-user/callback?token=…` and answers `200 {success:true, message:"Verification email sent"}`. The user is deleted when the link is opened.
+- Apple tokens are revoked first; a revoke failure is logged and doesn't block deletion.
+
+### Email codes
+
+`POST /email-otp/send-verification-otp {email, type:"sign-in"}` → the backend gets `send-email` `{type:"sign-in-code", data:{code, expiresInMinutes:10}}`. Only `type:"sign-in"` is accepted (`400 UNSUPPORTED_OTP_TYPE`). `POST /sign-in/email-otp {email, otp}` signs in, creating the user if new (gate permitting). If the backend can't send the email: `502 EMAIL_SEND_FAILED`.
+
+### Hooks
+
+Bodies: `contract/hooks.schema.json`. Every call is signed (`X-Auth-Kit-Timestamp`, `X-Auth-Kit-Signature: v1=<hex HMAC-SHA256(secret, "<ts>.<body>")>`) and has an `Idempotency-Key`, reused on the one retry (network error or 5xx). `can-sign-up` runs before any new user is created (email code, Apple, Google) and fails closed; a denial is `403 {code:"SIGN_UP_NOT_ALLOWED", message:<backend's message>}`. Linking a sign-in to an existing user doesn't ask the gate. `user-created` is best effort and doesn't block sign-in.
+
+### Account linking
+
+A social sign-in links to an existing user with the same email only when the provider says the email is verified and the local email is verified too. No provider skips this check. To connect an account with a different email (an Apple relay address, say), use `POST /link-social` while signed in.
+
+### Other routes
+
+`GET /health` → `{ok:true, version}`. The `/api/auth-kit/*` routes aren't in the OpenAPI file; they're documented above.
+
+## Supported clients
+
+This is server **0.1.x**. Clients declare `supportedServer: ">=0.1.0 <0.2.0"`.
+
+## Develop
+
+```sh
+bun run check            # typecheck + lint + openapi:check + unit tests
+bun run test             # unit tests (includes the contract suite in-process, memory DB)
+bun run test:contract    # builds the image, brings up compose (project authkit-server-contract), runs the contract suite over HTTP
+bun run openapi          # regenerate contract/openapi.json after changing plugins or Better Auth
+```
+
+The contract suite (`test/support/suite.ts`) runs twice: in-process and against the image. It covers email-code sign-in through fake-backend, bearer sessions, `/token` verified against `/jwks` and the claims schema, the sign-up gate, `user-created`, `send-email` failure, passkey registration and sign-in with a software authenticator (iOS origin, Android `apk-key-hash` origin, missing `Origin` refused), the one-time-token handoff, account deletion, CORS and cookie attributes, and the schema the tables live in.
+
+Release: bump `version` in `package.json` and `VERSION` in `src/config.ts`, run `bun run openapi` and `bun run test:contract`, tag `vX.Y.Z`, build `auth-kit-server:X.Y.Z`.
+
+## Passkey spike
+
+`.env.passkey-spike.example` and `templates/well-known/` hold what the real-device spike needs (`rpID=fullplate.app`). The well-known files are served by the app's domain, not by this service.

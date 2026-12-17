@@ -1,0 +1,169 @@
+export const VERSION = "0.1.0";
+
+export type EmailTransport = "hook" | "console";
+
+export interface AppleConfig {
+  serviceId: string;
+  bundleIds: string[];
+  teamId: string;
+  keyId: string;
+  privateKey: string;
+  /** Base URL of Apple's auth API. Overridable so tests can point at a fake. */
+  apiBase: string;
+}
+
+export interface GoogleConfig {
+  clientIds: string[];
+  clientSecret: string | undefined;
+}
+
+export interface Config {
+  port: number;
+  production: boolean;
+  databaseUrl: string;
+  databaseSchema: string;
+  baseUrl: string;
+  secret: string;
+  trustedOrigins: string[];
+  cookieDomain: string | undefined;
+  jwtIssuer: string;
+  jwtAudience: string;
+  passkey: { rpId: string; rpName: string; origins: string[] };
+  apple: AppleConfig | undefined;
+  google: GoogleConfig | undefined;
+  hooks: { url: string | undefined; secret: string | undefined; timeoutMs: number };
+  emailTransport: EmailTransport;
+  nativeRedirectUrls: string[];
+  rateLimit: {
+    enabled: boolean;
+    window: number;
+    max: number;
+    emailWindow: number;
+    emailMax: number;
+  };
+  deleteAccountConfirm: "none" | "email";
+  /** Header a trusted proxy sets with the client IP (e.g. x-forwarded-for); unset = socket address. */
+  clientIpHeader: string | undefined;
+}
+
+export class ConfigError extends Error {}
+
+type Env = Record<string, string | undefined>;
+
+function list(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function int(env: Env, name: string, fallback: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0)
+    throw new ConfigError(`${name} must be a non-negative integer`);
+  return n;
+}
+
+function required(env: Env, name: string): string {
+  const v = env[name];
+  if (!v) throw new ConfigError(`${name} is required`);
+  return v;
+}
+
+/** Turns `\n` escapes back into newlines, so a PEM key fits in one env line. */
+function pem(value: string): string {
+  return value.includes("\\n") ? value.replace(/\\n/g, "\n") : value;
+}
+
+export function loadConfig(env: Env = process.env): Config {
+  const production = env.NODE_ENV === "production";
+  const baseUrl = required(env, "BETTER_AUTH_URL").replace(/\/$/, "");
+  const secret = required(env, "BETTER_AUTH_SECRET");
+  if (production && secret.length < 32) {
+    throw new ConfigError("BETTER_AUTH_SECRET must be at least 32 characters in production");
+  }
+
+  const emailTransport = (env.EMAIL_TRANSPORT ?? "hook") as EmailTransport;
+  if (emailTransport !== "hook" && emailTransport !== "console") {
+    throw new ConfigError("EMAIL_TRANSPORT must be 'hook' or 'console'");
+  }
+  if (emailTransport === "console" && production) {
+    throw new ConfigError("EMAIL_TRANSPORT=console is refused when NODE_ENV=production");
+  }
+
+  const hooksUrl = env.AUTH_HOOKS_URL?.replace(/\/$/, "") || undefined;
+  const hooksSecret = env.AUTH_HOOKS_SECRET || undefined;
+  if (hooksUrl && !hooksSecret)
+    throw new ConfigError("AUTH_HOOKS_SECRET is required with AUTH_HOOKS_URL");
+  if (production && !hooksUrl) throw new ConfigError("AUTH_HOOKS_URL is required in production");
+  if (emailTransport === "hook" && !hooksUrl) {
+    throw new ConfigError(
+      "EMAIL_TRANSPORT=hook needs AUTH_HOOKS_URL (or set EMAIL_TRANSPORT=console)",
+    );
+  }
+
+  const appleVars = ["APPLE_SERVICE_ID", "APPLE_TEAM_ID", "APPLE_KEY_ID", "APPLE_PRIVATE_KEY"];
+  const appleSet = appleVars.filter((n) => env[n]);
+  if (appleSet.length > 0 && appleSet.length < appleVars.length) {
+    const missing = appleVars.filter((n) => !env[n]).join(", ");
+    throw new ConfigError(`Apple sign-in is partly configured; missing ${missing}`);
+  }
+  const apple: AppleConfig | undefined =
+    appleSet.length === appleVars.length
+      ? {
+          serviceId: required(env, "APPLE_SERVICE_ID"),
+          bundleIds: list(env.APPLE_BUNDLE_IDS),
+          teamId: required(env, "APPLE_TEAM_ID"),
+          keyId: required(env, "APPLE_KEY_ID"),
+          privateKey: pem(required(env, "APPLE_PRIVATE_KEY")),
+          apiBase: (env.APPLE_API_BASE || "https://appleid.apple.com").replace(/\/$/, ""),
+        }
+      : undefined;
+
+  const googleIds = list(env.GOOGLE_CLIENT_IDS);
+  const google: GoogleConfig | undefined =
+    googleIds.length > 0
+      ? { clientIds: googleIds, clientSecret: env.GOOGLE_CLIENT_SECRET || undefined }
+      : undefined;
+
+  const rpId = env.PASSKEY_RP_ID || new URL(baseUrl).hostname;
+  const passkeyOrigins = list(env.PASSKEY_ORIGINS);
+
+  return {
+    port: int(env, "PORT", 3000),
+    production,
+    databaseUrl: required(env, "DATABASE_URL"),
+    databaseSchema: env.DATABASE_SCHEMA || "better_auth",
+    baseUrl,
+    secret,
+    trustedOrigins: list(env.TRUSTED_ORIGINS),
+    cookieDomain: env.COOKIE_DOMAIN || undefined,
+    jwtIssuer: env.JWT_ISSUER || baseUrl,
+    jwtAudience: env.JWT_AUDIENCE || baseUrl,
+    passkey: {
+      rpId,
+      rpName: env.PASSKEY_RP_NAME || rpId,
+      origins: passkeyOrigins.length > 0 ? passkeyOrigins : [new URL(baseUrl).origin],
+    },
+    apple,
+    google,
+    hooks: {
+      url: hooksUrl,
+      secret: hooksSecret,
+      timeoutMs: int(env, "AUTH_HOOKS_TIMEOUT_MS", 5000),
+    },
+    emailTransport,
+    nativeRedirectUrls: list(env.NATIVE_REDIRECT_URLS),
+    rateLimit: {
+      enabled: env.RATE_LIMIT_ENABLED !== "false",
+      window: int(env, "RATE_LIMIT_WINDOW", 60),
+      max: int(env, "RATE_LIMIT_MAX", 100),
+      emailWindow: int(env, "RATE_LIMIT_EMAIL_WINDOW", 60),
+      emailMax: int(env, "RATE_LIMIT_EMAIL_MAX", 3),
+    },
+    deleteAccountConfirm: env.DELETE_ACCOUNT_CONFIRM === "email" ? "email" : "none",
+    clientIpHeader: env.CLIENT_IP_HEADER?.toLowerCase() || undefined,
+  };
+}

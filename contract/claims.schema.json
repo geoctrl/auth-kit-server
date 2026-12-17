@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://auth-kit.dev/contract/claims.schema.json",
+  "title": "auth-kit JWT claims",
+  "description": "Payload of the JWT from GET /api/auth/token (ES256, kid in header, verify against /api/auth/jwks). No other claims are present.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["iss", "aud", "sub", "iat", "exp", "email", "email_verified", "name"],
+  "properties": {
+    "iss": { "type": "string", "description": "AUTH_URL, or JWT_ISSUER when set" },
+    "aud": { "type": "string", "description": "JWT_AUDIENCE" },
+    "sub": {
+      "type": "string",
+      "minLength": 1,
+      "description": "auth-kit user id (never a provider's id)"
+    },
+    "iat": { "type": "integer", "description": "issued at, seconds" },
+    "exp": { "type": "integer", "description": "expiry, seconds; iat + 900" },
+    "email": { "type": "string" },
+    "email_verified": { "type": "boolean" },
+    "name": { "type": ["string", "null"] },
+    "org_id": { "type": "string", "description": "B2B only (P3)" },
+    "org_role": { "type": "string", "description": "B2B only (P3)" }
+  }
+}

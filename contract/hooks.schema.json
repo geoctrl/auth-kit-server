@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://auth-kit.dev/contract/hooks.schema.json",
+  "title": "auth-kit hook bodies",
+  "description": "Bodies the auth service POSTs to AUTH_HOOKS_URL + path. Every call carries X-Auth-Kit-Timestamp, X-Auth-Kit-Signature: v1=hex(HMAC-SHA256(AUTH_HOOKS_SECRET, '<timestamp>.<raw body>')) and Idempotency-Key (same on the one retry). Timeout 5 s; one retry on network error or 5xx.",
+  "$defs": {
+    "canSignUpRequest": {
+      "description": "POST /can-sign-up. Fails closed: an error or non-2xx is a denial.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["email", "provider"],
+      "properties": {
+        "email": { "type": "string" },
+        "provider": { "type": "string", "description": "email-otp, apple, google, ..." }
+      }
+    },
+    "canSignUpResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["allow"],
+          "properties": { "allow": { "const": true } }
+        },
+        {
+          "type": "object",
+          "required": ["allow", "message"],
+          "properties": { "allow": { "const": false }, "message": { "type": "string" } }
+        }
+      ]
+    },
+    "userCreatedRequest": {
+      "description": "POST /user-created. Best effort; any 2xx.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "email", "name", "emailVerified", "createdAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "email": { "type": "string" },
+        "name": { "type": ["string", "null"] },
+        "emailVerified": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "sendEmailRequest": {
+      "description": "POST /send-email. Any 2xx; otherwise the auth call fails with 502 EMAIL_SEND_FAILED. Never log data.code or data.url.",
+      "oneOf": [
+        { "$ref": "#/$defs/email/sign-in-code" },
+        { "$ref": "#/$defs/email/verify-email" },
+        { "$ref": "#/$defs/email/change-email" },
+        { "$ref": "#/$defs/email/delete-account" },
+        { "$ref": "#/$defs/email/org-invite" }
+      ]
+    },
+    "email": {
+      "sign-in-code": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "to", "data"],
+        "properties": {
+          "type": { "const": "sign-in-code" },
+          "to": { "type": "string" },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "expiresInMinutes"],
+            "properties": {
+              "code": { "type": "string", "pattern": "^[0-9]{6}$" },
+              "expiresInMinutes": { "type": "integer" }
+            }
+          }
+        }
+      },
+      "verify-email": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "to", "data"],
+        "properties": {
+          "type": { "const": "verify-email" },
+          "to": { "type": "string" },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url"],
+            "properties": { "url": { "type": "string" } }
+          }
+        }
+      },
+      "change-email": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "to", "data"],
+        "properties": {
+          "type": { "const": "change-email" },
+          "to": { "type": "string" },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "newEmail"],
+            "properties": { "url": { "type": "string" }, "newEmail": { "type": "string" } }
+          }
+        }
+      },
+      "delete-account": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "to", "data"],
+        "properties": {
+          "type": { "const": "delete-account" },
+          "to": { "type": "string" },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url"],
+            "properties": { "url": { "type": "string" } }
+          }
+        }
+      },
+      "org-invite": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "to", "data"],
+        "properties": {
+          "type": { "const": "org-invite" },
+          "to": { "type": "string" },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "orgName", "inviterName"],
+            "properties": {
+              "url": { "type": "string" },
+              "orgName": { "type": "string" },
+              "inviterName": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

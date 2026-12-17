@@ -1,0 +1,13 @@
+{
+  "webcredentials": {
+    "apps": ["TEAMID.app.fullplate.ios"]
+  },
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["TEAMID.app.fullplate.ios"],
+        "components": [{ "/": "/native/callback*" }]
+      }
+    ]
+  }
+}
