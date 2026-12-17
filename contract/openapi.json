@@ -3,7 +3,7 @@
   "info": {
     "title": "auth-kit server",
     "description": "API Reference for your Better Auth Instance",
-    "version": "0.1.2"
+    "version": "0.1.3"
   },
   "components": {
     "schemas": {

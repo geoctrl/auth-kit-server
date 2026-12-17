@@ -12,6 +12,7 @@ import {
   type HookClient,
   type Logger,
 } from "./hooks.ts";
+import { deferNativeLink } from "./native-link.ts";
 
 export const SIGN_UP_NOT_ALLOWED = "SIGN_UP_NOT_ALLOWED";
 export const EMAIL_SEND_FAILED = "EMAIL_SEND_FAILED";
@@ -160,6 +161,12 @@ export function createAuth(deps: AuthDeps) {
         sendEmail("verify-email", user.email, { url }),
     },
     databaseHooks: {
+      account: {
+        create: {
+          // Native redirect links wait for the app to confirm (see native-link.ts).
+          before: async (account, ctx) => deferNativeLink(config.secret, account, ctx),
+        },
+      },
       user: {
         create: {
           after: async (user) => {

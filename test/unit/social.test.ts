@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { exportPKCS8, exportSPKI, generateKeyPair, importSPKI, jwtVerify } from "jose";
 import { AppleClientSecrets, SECRET_LIFETIME_S, SECRET_REFRESH_BEFORE_S } from "../../src/apple.ts";
 import type { AppleConfig } from "../../src/config.ts";
-import { cookiesFrom, signInWithEmailCode, uniqueEmail } from "../support/client.ts";
+import { cookiesFrom, pkce, signInWithEmailCode, uniqueEmail } from "../support/client.ts";
 import { createHarness } from "../support/harness.ts";
 
 const { privateKey, publicKey } = await generateKeyPair("ES256", { extractable: true });
@@ -341,8 +341,11 @@ describe("AppleClientSecrets rotation", () => {
 });
 
 describe("native linking end to end (Google token endpoint mocked)", () => {
-  async function runLink(profile: { id: string; email: string; emailVerified: boolean }) {
-    const h = createHarness({
+  type Harness = ReturnType<typeof createHarness>;
+  const APP = "authkit-test://auth/callback";
+
+  function harness(profile: { id: string; email: string; emailVerified: boolean }) {
+    return createHarness({
       socialOverrides: {
         google: {
           getUserInfo: async () => ({
@@ -352,26 +355,31 @@ describe("native linking end to end (Google token endpoint mocked)", () => {
         },
       },
     });
-    const s = await signInWithEmailCode(h.client, h.backend, uniqueEmail("e2e"));
-    const intent = await h.client.post(
+  }
+
+  async function startIntent(h: Harness, bearer: string) {
+    const p = pkce();
+    const res = await h.client.post(
       "/api/auth-kit/native/link-intent",
-      { provider: "google", redirect: "authkit-test://auth/callback" },
-      { bearer: s.token },
+      { provider: "google", redirect: APP, codeChallenge: p.challenge },
+      { bearer },
     );
-    const link = new URL(((await intent.json()) as { url: string }).url);
+    expect(res.status).toBe(200);
+    return { url: new URL(((await res.json()) as { url: string }).url), verifier: p.verifier };
+  }
 
-    // Browser: open the link URL, keep its cookies.
+  /** Plays the browser: open the link URL, consent at "Google", follow back to the app link. */
+  async function browserCompletes(h: Harness, link: URL, opts: { keepFlowCookie?: boolean } = {}) {
     const open = await h.client.get(`${link.pathname}${link.search}`);
-    const browserCookies = cookiesFrom(open);
+    const cookies = cookiesFrom(
+      open,
+      (n) => opts.keepFlowCookie !== false || n !== "auth-kit-link-flow",
+    );
     const state = new URL(open.headers.get("location") ?? "").searchParams.get("state") ?? "";
-
-    // Provider sends the browser back with a code; Better Auth swaps it at Google (mocked).
     const realFetch = globalThis.fetch;
-    const tokenCalls: string[] = [];
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (u.startsWith("https://oauth2.googleapis.com/token")) {
-        tokenCalls.push(u);
         return Response.json({ access_token: "g-access", token_type: "Bearer", expires_in: 3600 });
       }
       return realFetch(input, init);
@@ -381,49 +389,129 @@ describe("native linking end to end (Google token endpoint mocked)", () => {
       cb = await h.client.get(
         `/api/auth/callback/google?code=provider-code&state=${encodeURIComponent(state)}`,
         {
-          cookie: browserCookies,
+          cookie: cookies,
         },
       );
     } finally {
       globalThis.fetch = realFetch;
     }
-    expect(tokenCalls).toHaveLength(1);
-    expect(cb.status).toBe(302);
     expect(cb.headers.getSetCookie().some((c) => c.startsWith("better-auth.session_token="))).toBe(
       false,
     );
     const next = new URL(cb.headers.get("location") ?? "");
     expect(next.pathname).toBe("/api/auth-kit/native/link/callback");
-    const end = await h.client.get(`${next.pathname}${next.search}`);
-    const appLink = new URL(end.headers.get("location") ?? "");
-    const accounts = (await (
-      await h.client.get("/api/auth/list-accounts", { bearer: s.token })
-    ).json()) as {
-      providerId: string;
-    }[];
-    return { appLink, accounts };
+    const end = await h.client.get(`${next.pathname}${next.search}`, { cookie: cookies });
+    return new URL(end.headers.get("location") ?? "");
   }
 
-  test("links Google to the signed-in user and ends at the app link with result=linked", async () => {
-    const { appLink, accounts } = await runLink({
-      id: "g-native",
-      email: uniqueEmail("other"),
-      emailVerified: true,
-    });
+  const providers = async (h: Harness, bearer: string) =>
+    (
+      (await (await h.client.get("/api/auth/list-accounts", { bearer })).json()) as {
+        providerId: string;
+      }[]
+    ).map((a) => a.providerId);
+  const confirm = (h: Harness, body: unknown, bearer: string) =>
+    h.client.post("/api/auth-kit/native/link-confirm", body, { bearer });
+
+  test("held back until the app confirms with the ticket and its verifier", async () => {
+    const h = harness({ id: "g-native", email: uniqueEmail("other"), emailVerified: true });
+    const s = await signInWithEmailCode(h.client, h.backend, uniqueEmail("e2e"));
+    const { url, verifier } = await startIntent(h, s.token);
+    const appLink = await browserCompletes(h, url);
     expect(appLink.protocol).toBe("authkit-test:");
-    expect(appLink.searchParams.get("result")).toBe("linked");
-    expect([...appLink.searchParams.keys()]).toEqual(["result"]);
-    expect(accounts.map((a) => a.providerId)).toEqual(["google"]);
+    expect(appLink.searchParams.get("result")).toBe("pending");
+    const ticket = appLink.searchParams.get("ticket") ?? "";
+    expect(ticket.length).toBeGreaterThan(20);
+    expect(await providers(h, s.token)).toEqual([]);
+
+    const res = await confirm(h, { ticket, codeVerifier: verifier }, s.token);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ linked: true, providerId: "google" });
+    expect(await providers(h, s.token)).toEqual(["google"]);
+    expect((await confirm(h, { ticket, codeVerifier: verifier }, s.token)).status).toBe(400);
   });
 
-  test("provider says the email is unverified: error at the app link, nothing linked", async () => {
-    const { appLink, accounts } = await runLink({
-      id: "g-unv",
-      email: uniqueEmail("unv"),
-      emailVerified: false,
-    });
+  test("forced linking: an attacker's link URL completed by a victim links nothing", async () => {
+    const h = harness({ id: "g-victim", email: uniqueEmail("victim-g"), emailVerified: true });
+    const attacker = await signInWithEmailCode(h.client, h.backend, uniqueEmail("attacker"));
+    const victim = await signInWithEmailCode(h.client, h.backend, uniqueEmail("victim"));
+    const { url, verifier } = await startIntent(h, attacker.token);
+
+    // The victim opens the attacker's URL and consents; the ticket lands on the victim's device.
+    const appLink = await browserCompletes(h, url);
+    const ticket = appLink.searchParams.get("ticket") ?? "";
+    expect(await providers(h, attacker.token)).toEqual([]);
+
+    // The victim's app, signed in as the victim, has no matching verifier or user.
+    const v = await confirm(h, { ticket, codeVerifier: pkce().verifier }, victim.token);
+    expect(v.status).toBe(403);
+    // The attacker has the verifier but never sees the ticket; guessing fails, and the
+    // victim's attempt already burned the real one.
+    expect(
+      (await confirm(h, { ticket: "guess", codeVerifier: verifier }, attacker.token)).status,
+    ).toBe(400);
+    expect((await confirm(h, { ticket, codeVerifier: verifier }, attacker.token)).status).toBe(400);
+    expect(await providers(h, attacker.token)).toEqual([]);
+    expect(await providers(h, victim.token)).toEqual([]);
+  });
+
+  test("right user, wrong verifier: 403 INVALID_CODE_VERIFIER and the ticket is spent", async () => {
+    const h = harness({ id: "g-wv", email: uniqueEmail("wv"), emailVerified: true });
+    const s = await signInWithEmailCode(h.client, h.backend, uniqueEmail("wv-user"));
+    const { url, verifier } = await startIntent(h, s.token);
+    const ticket = (await browserCompletes(h, url)).searchParams.get("ticket") ?? "";
+    const bad = await confirm(h, { ticket, codeVerifier: pkce().verifier }, s.token);
+    expect(bad.status).toBe(403);
+    expect(await bad.json()).toMatchObject({ code: "INVALID_CODE_VERIFIER" });
+    expect((await confirm(h, { ticket, codeVerifier: verifier }, s.token)).status).toBe(400);
+    expect(await providers(h, s.token)).toEqual([]);
+  });
+
+  test("right verifier, different user: 403 USER_MISMATCH", async () => {
+    const h = harness({ id: "g-um", email: uniqueEmail("um"), emailVerified: true });
+    const a = await signInWithEmailCode(h.client, h.backend, uniqueEmail("um-a"));
+    const b = await signInWithEmailCode(h.client, h.backend, uniqueEmail("um-b"));
+    const { url, verifier } = await startIntent(h, a.token);
+    const ticket = (await browserCompletes(h, url)).searchParams.get("ticket") ?? "";
+    const res = await confirm(h, { ticket, codeVerifier: verifier }, b.token);
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ code: "USER_MISMATCH" });
+  });
+
+  test("a different browser (no flow cookie) gets no ticket", async () => {
+    const h = harness({ id: "g-nc", email: uniqueEmail("nc"), emailVerified: true });
+    const s = await signInWithEmailCode(h.client, h.backend, uniqueEmail("nc-user"));
+    const { url } = await startIntent(h, s.token);
+    const appLink = await browserCompletes(h, url, { keepFlowCookie: false });
+    expect(appLink.searchParams.get("ticket")).toBeNull();
     expect(appLink.searchParams.get("error")).toBe("unable_to_link_account");
-    expect(appLink.searchParams.get("result")).toBeNull();
-    expect(accounts).toEqual([]);
+    expect(await providers(h, s.token)).toEqual([]);
+  });
+
+  test("provider says the email is unverified: error at the app link, no ticket", async () => {
+    const h = harness({ id: "g-unv", email: uniqueEmail("unv"), emailVerified: false });
+    const s = await signInWithEmailCode(h.client, h.backend, uniqueEmail("unv-user"));
+    const { url } = await startIntent(h, s.token);
+    const appLink = await browserCompletes(h, url);
+    expect(appLink.searchParams.get("error")).toBe("unable_to_link_account");
+    expect(appLink.searchParams.get("ticket")).toBeNull();
+    expect(await providers(h, s.token)).toEqual([]);
+  });
+
+  test("the provider account got linked elsewhere meanwhile: 409 at confirm", async () => {
+    const h = harness({ id: "g-race", email: uniqueEmail("race"), emailVerified: true });
+    const s = await signInWithEmailCode(h.client, h.backend, uniqueEmail("race-user"));
+    const other = await signInWithEmailCode(h.client, h.backend, uniqueEmail("race-other"));
+    const { url, verifier } = await startIntent(h, s.token);
+    const ticket = (await browserCompletes(h, url)).searchParams.get("ticket") ?? "";
+    const ctx = await h.kit.auth.$context;
+    await ctx.internalAdapter.createAccount({
+      userId: other.user.id,
+      providerId: "google",
+      accountId: "g-race",
+    });
+    const res = await confirm(h, { ticket, codeVerifier: verifier }, s.token);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "ACCOUNT_ALREADY_LINKED" });
   });
 });

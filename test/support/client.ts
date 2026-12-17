@@ -147,3 +147,10 @@ export async function signInWithEmailCode(
   const body = (await res.json()) as { user: SignedIn["user"] };
   return { token, cookie: cookiesFrom(res), user: body.user };
 }
+
+/** A PKCE-style pair for native link intents. */
+export function pkce(): { verifier: string; challenge: string } {
+  const verifier = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+  const challenge = new Bun.CryptoHasher("sha256").update(verifier).digest("base64url");
+  return { verifier, challenge };
+}

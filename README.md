@@ -19,9 +19,9 @@ Requires Bun 1.3.10+ and Docker.
 ### Image and local stack
 
 ```sh
-docker build -t auth-kit-server:0.1.2 .
+docker build -t auth-kit-server:0.1.3 .
 docker compose -p authkit-server up -d --wait
-curl localhost:3100/health    # {"ok":true,"version":"0.1.2"}
+curl localhost:3100/health    # {"ok":true,"version":"0.1.3"}
 ```
 
 `compose.yaml` runs `postgres:17`, `auth` (the image) and `fake-backend`. Host ports come from `AUTH_PORT` (3100), `BACKEND_PORT` (3200) and `PG_PORT` (5434), so several stacks can run side by side with different `-p` project names. `AUTH_KIT_IMAGE` picks the image tag.
@@ -37,40 +37,55 @@ curl localhost:3100/health    # {"ok":true,"version":"0.1.2"}
 | `GET /test/sign-up-checks`         | `can-sign-up` bodies received                                               |
 | `POST /test/reset`                 | clear everything                                                            |
 
-The container runs pending migrations and then serves. `docker run ... auth-kit-server:0.1.2 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
+The container runs pending migrations and then serves. `docker run ... auth-kit-server:0.1.3 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
 
 ## Configure
 
 All configuration is env. `.env.example` lists every variable with comments. A provider is on only when its variables are set.
 
-| Var                                                                      | Default                     | Notes                                                                                                                           |
-| ------------------------------------------------------------------------ | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `PORT`                                                                   | 3000                        |                                                                                                                                 |
-| `DATABASE_URL`                                                           | required                    |                                                                                                                                 |
-| `DATABASE_SCHEMA`                                                        | `better_auth`               | created if missing; app tables stay in `public`                                                                                 |
-| `BETTER_AUTH_URL`                                                        | required                    | public origin of this service (`AUTH_URL`)                                                                                      |
-| `BETTER_AUTH_SECRET`                                                     | required                    | ≥32 chars in production                                                                                                         |
-| `TRUSTED_ORIGINS`                                                        |                             | comma list of web origins; also the CORS allow-list                                                                             |
-| `COOKIE_DOMAIN`                                                          |                             | e.g. `fullplate.app`; turns on cross-subdomain cookies                                                                          |
-| `JWT_ISSUER` / `JWT_AUDIENCE`                                            | `BETTER_AUTH_URL`           |                                                                                                                                 |
-| `PASSKEY_RP_ID` / `PASSKEY_RP_NAME`                                      | host of `BETTER_AUTH_URL`   |                                                                                                                                 |
-| `PASSKEY_ORIGINS`                                                        | origin of `BETTER_AUTH_URL` | comma list; include `https://<rpID>` for iOS and `android:apk-key-hash:<hash>` for Android                                      |
-| `APPLE_SERVICE_ID`, `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY` |                             | all four or none; `.p8` contents, `\n` allowed                                                                                  |
-| `APPLE_BUNDLE_IDS`                                                       |                             | comma list; accepted ID-token audiences and the client id for native code exchange                                              |
-| `APPLE_API_BASE`                                                         | `https://appleid.apple.com` | for tests                                                                                                                       |
-| `GOOGLE_CLIENT_IDS`                                                      |                             | comma list, web first; `GOOGLE_CLIENT_SECRET` for the redirect flow                                                             |
-| `AUTH_HOOKS_URL`, `AUTH_HOOKS_SECRET`                                    |                             | required in production                                                                                                          |
-| `AUTH_HOOKS_TIMEOUT_MS`                                                  | 5000                        |                                                                                                                                 |
-| `EMAIL_TRANSPORT`                                                        | `hook`                      | `console` prints emails (refused in production)                                                                                 |
-| `NATIVE_REDIRECT_URLS`                                                   |                             | allowed app links for the native handoff                                                                                        |
-| `RATE_LIMIT_ENABLED`                                                     | `true`                      | per client IP, stored in Postgres                                                                                               |
-| `RATE_LIMIT_WINDOW` / `RATE_LIMIT_MAX`                                   | 60 / 100                    | all endpoints                                                                                                                   |
-| `RATE_LIMIT_EMAIL_WINDOW` / `RATE_LIMIT_EMAIL_MAX`                       | 60 / 3                      | send-code (and 3× that for sign-in with a code)                                                                                 |
-| `CLIENT_IP_HEADER`                                                       |                             | header a trusted proxy sets (`cf-connecting-ip`, `x-forwarded-for`). Unset = socket address; client-sent IP headers are ignored |
-| `DELETE_ACCOUNT_CONFIRM`                                                 | `none`                      | `email` sends a `delete-account` email instead of deleting at once                                                              |
-| `MIGRATE_ON_START`                                                       | `true`                      |                                                                                                                                 |
+| Var                                                                      | Default                     | Notes                                                                                                                                                                            |
+| ------------------------------------------------------------------------ | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`                                                                   | 3000                        |                                                                                                                                                                                  |
+| `DATABASE_URL`                                                           | required                    |                                                                                                                                                                                  |
+| `DATABASE_SCHEMA`                                                        | `better_auth`               | created if missing; app tables stay in `public`                                                                                                                                  |
+| `BETTER_AUTH_URL`                                                        | required                    | public origin of this service (`AUTH_URL`)                                                                                                                                       |
+| `BETTER_AUTH_SECRET`                                                     | required                    | ≥32 chars in production                                                                                                                                                          |
+| `TRUSTED_ORIGINS`                                                        |                             | comma list of web origins; also the CORS allow-list                                                                                                                              |
+| `COOKIE_DOMAIN`                                                          |                             | e.g. `fullplate.app`; turns on cross-subdomain cookies                                                                                                                           |
+| `JWT_ISSUER` / `JWT_AUDIENCE`                                            | `BETTER_AUTH_URL`           |                                                                                                                                                                                  |
+| `PASSKEY_RP_ID` / `PASSKEY_RP_NAME`                                      | host of `BETTER_AUTH_URL`   |                                                                                                                                                                                  |
+| `PASSKEY_ORIGINS`                                                        | origin of `BETTER_AUTH_URL` | comma list; include `https://<rpID>` for iOS and `android:apk-key-hash:<hash>` for Android                                                                                       |
+| `APPLE_SERVICE_ID`, `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY` |                             | all four or none; `.p8` contents, `\n` allowed                                                                                                                                   |
+| `APPLE_BUNDLE_IDS`                                                       |                             | comma list; accepted ID-token audiences and the client id for native code exchange                                                                                               |
+| `APPLE_API_BASE`                                                         | `https://appleid.apple.com` | for tests                                                                                                                                                                        |
+| `GOOGLE_CLIENT_IDS`                                                      |                             | comma list, web first; `GOOGLE_CLIENT_SECRET` for the redirect flow                                                                                                              |
+| `AUTH_HOOKS_URL`, `AUTH_HOOKS_SECRET`                                    |                             | required in production                                                                                                                                                           |
+| `AUTH_HOOKS_TIMEOUT_MS`                                                  | 5000                        |                                                                                                                                                                                  |
+| `EMAIL_TRANSPORT`                                                        | `hook`                      | `console` prints emails (refused in production)                                                                                                                                  |
+| `NATIVE_REDIRECT_URLS`                                                   |                             | allowed app links for the native handoff                                                                                                                                         |
+| `RATE_LIMIT_ENABLED`                                                     | `true`                      | per client IP, stored in Postgres                                                                                                                                                |
+| `RATE_LIMIT_WINDOW` / `RATE_LIMIT_MAX`                                   | 60 / 100                    | all endpoints                                                                                                                                                                    |
+| `RATE_LIMIT_EMAIL_WINDOW` / `RATE_LIMIT_EMAIL_MAX`                       | 60 / 3                      | send-code (and 3× that for sign-in with a code)                                                                                                                                  |
+| `RATE_LIMIT_NATIVE_WINDOW` / `RATE_LIMIT_NATIVE_MAX`                     | 60 / 10                     | each `/api/auth-kit/*` route, per client IP; in memory per instance; `429 TOO_MANY_REQUESTS` with `Retry-After`                                                                  |
+| `CLIENT_IP_HEADER`                                                       |                             | header your trusted proxy sets with the client IP. Unset = the socket address, and client-sent IP headers are ignored. See [Client IP behind a proxy](#client-ip-behind-a-proxy) |
+| `CLIENT_IP_PROXY_DEPTH`                                                  | 1                           | for `x-forwarded-for` only: take the Nth entry from the right (1 = the address your outermost proxy saw)                                                                         |
+| `DELETE_ACCOUNT_CONFIRM`                                                 | `none`                      | `email` sends a `delete-account` email instead of deleting at once                                                                                                               |
+| `MIGRATE_ON_START`                                                       | `true`                      |                                                                                                                                                                                  |
 
 The dev compose stack raises the rate limits so client test suites don't trip them.
+
+### Client IP behind a proxy
+
+Rate limits are per client IP, so the IP must be one the client can't choose.
+
+- **No proxy:** leave `CLIENT_IP_HEADER` unset. The socket address is used and any `X-Forwarded-For` the client sends is ignored.
+- **`x-forwarded-for`:** each proxy appends the address it saw, so everything left of your own proxies is client-controlled. The service takes the entry `CLIENT_IP_PROXY_DEPTH` places from the right: `1` when one proxy (say Traefik) sits in front, `2` for CDN → load balancer → service, and so on.
+- **Single-value headers** (`cf-connecting-ip`, `x-real-ip`): trusted as-is. Use them only if your proxy overwrites them.
+- A value that isn't a valid IP falls back to the socket address.
+
+### Native redirect links: use https
+
+`NATIVE_REDIRECT_URLS` should be https universal links (iOS) / verified app links (Android), e.g. `https://fullplate.app/native/callback`. Another app can register a custom scheme (`fullplate://`) and receive the one-time token or link ticket meant for yours (Android Custom Tabs in particular). In production the service logs a warning at startup for each non-https entry.
 
 ## Use
 
@@ -105,18 +120,27 @@ Better Auth checks the `Origin` header only on POSTs that carry a `Cookie` heade
 
 Open `GET /api/auth-kit/native/start?provider=<apple|google>&redirect=<app link>` in `ASWebAuthenticationSession` / a Custom Tab. After the provider, the browser lands on `<app link>?token=<one-time token>` (or `?error=<code>`). Swap it with `POST /api/auth/one-time-token/verify {token}` → session and `set-auth-token`. Tokens are single-use and last 3 minutes. `redirect` must match `NATIVE_REDIRECT_URLS` (same scheme and host, path prefix); otherwise `400 INVALID_REDIRECT`.
 
-### Native linking through a redirect provider (since 0.1.2)
+### Native linking through a redirect provider (since 0.1.2; confirm step since 0.1.3)
 
-Lets a signed-in native app link a provider that has no native SDK on that platform (Apple on Android, or any redirect-only provider) in `ASWebAuthenticationSession` / a Custom Tab.
+Lets a signed-in native app link a provider that has no native SDK on that platform (Apple on Android, or any redirect-only provider) in `ASWebAuthenticationSession` / a Custom Tab. Since 0.1.3 nothing is linked until the app that started the flow confirms it, so a link URL sent to someone else links nothing.
 
-1. `POST /api/auth-kit/native/link-intent {provider, redirect}` with `Authorization: Bearer <session token>` → `200 {url, expiresIn: 180}`. `redirect` must match `NATIVE_REDIRECT_URLS`. Errors: `401`, `400 INVALID_REDIRECT`, `400 PROVIDER_NOT_FOUND`.
-2. Open `url` in the browser session. It holds a single-use code (3 minutes, bound to this user and session, stored hashed; the session token is kept encrypted server-side, never in the URL). The server starts Better Auth's link flow and sends the browser to the provider. The browser gets only the OAuth state cookie, no session cookie.
-3. The provider returns to `/api/auth/callback/<provider>`. Better Auth links the account to the user, then the browser ends at the app link:
-   - `<redirect>?result=linked`, or
-   - `<redirect>?error=<code>`: `invalid_link_code` (used, expired or unknown), `session_expired` (signed out since step 1), `link_failed`, or Better Auth's own codes such as `unable_to_link_account` (provider says the email is unverified) and `account_already_linked_to_different_user`.
-4. Refresh `GET /api/auth/list-accounts` to show the result. The app link carries no credentials, so treat `result=linked` as a hint, not proof.
+1. Make a PKCE-style pair: `codeVerifier` = 43–128 random chars from `[A-Za-z0-9-._~]` (e.g. 32 random bytes, base64url); `codeChallenge` = base64url(SHA-256(`codeVerifier`)), no padding (43 chars). Keep the verifier in memory.
+2. `POST /api/auth-kit/native/link-intent {provider, redirect, codeChallenge}` with `Authorization: Bearer <session token>` → `200 {url, expiresIn: 180}`. Errors: `401`, `400 INVALID_REDIRECT` (not in `NATIVE_REDIRECT_URLS`), `400 PROVIDER_NOT_FOUND`, `400 INVALID_CODE_CHALLENGE`.
+3. Open `url` in the browser session. It holds a single-use code (3 minutes, stored hashed; the session token stays encrypted server-side, never in a URL). The server starts Better Auth's link flow and sends the browser to the provider. The browser gets the OAuth state cookie and an `auth-kit-link-flow` cookie, never a session cookie.
+4. After the provider, Better Auth holds the new account back and the browser ends at the app link:
+   - `<redirect>?result=pending&ticket=<ticket>`: go to step 5. The ticket is single-use, lasts 3 minutes and is useless without the verifier and the same user's session.
+   - `<redirect>?result=linked`: the provider account was already linked to this user (nothing new).
+   - `<redirect>?error=<code>`: `invalid_link_code` (used, expired or unknown), `session_expired` (signed out since step 2), `link_failed`, or Better Auth's own, such as `unable_to_link_account` (the provider says the email is unverified, or the browser lost the flow cookie) and `account_already_linked_to_different_user`.
+5. `POST /api/auth-kit/native/link-confirm {ticket, codeVerifier}` with the same user's bearer session → `200 {linked: true, providerId}`. Errors: `401`; `400 INVALID_TICKET` (unknown, used or expired); `403 INVALID_CODE_VERIFIER`; `403 USER_MISMATCH`; `409 ACCOUNT_ALREADY_LINKED` (linked to another user meanwhile). Any attempt spends the ticket. Only confirm a ticket for a link your app started (you have its verifier); ignore one that arrives otherwise.
+6. Refresh `GET /api/auth/list-accounts`.
 
-A bad code with a redirect that isn't allow-listed answers `400` JSON instead of redirecting. Linking needs a provider email marked verified; the email may differ from the user's.
+A bad code with a redirect that isn't allow-listed answers `400` JSON instead of redirecting. Linking needs a provider email marked verified; it may differ from the user's.
+
+### Request rules for `/api/auth-kit/*`
+
+- POST bodies must be `Content-Type: application/json`; otherwise `415 UNSUPPORTED_MEDIA_TYPE`.
+- An `Origin` header, if sent, must be the service's own origin or in `TRUSTED_ORIGINS`; otherwise `403 INVALID_ORIGIN`. Native clients can leave it out.
+- Rate limited per client IP and route (`RATE_LIMIT_NATIVE_*`): `429 TOO_MANY_REQUESTS` with `Retry-After`.
 
 ### Account deletion
 

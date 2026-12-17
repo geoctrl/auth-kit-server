@@ -19,7 +19,7 @@ services:
       retries: 30
 
   fake-backend:
-    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.2}
+    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.3}
     build: .
     entrypoint: ["bun", "fake-backend/server.ts"]
     command: []
@@ -35,7 +35,7 @@ services:
       retries: 30
 
   auth:
-    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.2}
+    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.3}
     build: .
     depends_on:
       postgres:
@@ -65,5 +65,33 @@ services:
       # Generous limits so client test suites don't trip them; production uses the defaults.
       RATE_LIMIT_EMAIL_MAX: ${RATE_LIMIT_EMAIL_MAX:-1000}
       RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-10000}
+      RATE_LIMIT_NATIVE_MAX: ${RATE_LIMIT_NATIVE_MAX:-10000}
     ports:
       - "${AUTH_PORT:-3100}:3000"
+
+  # Contract tests only (`--profile strict`): production mode, a trusted proxy header and low
+  # limits, to test rate limiting and startup warnings. Not part of the normal dev stack.
+  auth-strict:
+    profiles: ["strict"]
+    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.3}
+    depends_on:
+      auth:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      MIGRATE_ON_START: "false"
+      DATABASE_URL: postgres://authkit:authkit@postgres:5432/authkit
+      BETTER_AUTH_URL: http://localhost:${AUTH_STRICT_PORT:-3101}
+      BETTER_AUTH_SECRET: dev-secret-at-least-32-characters-long!!
+      TRUSTED_ORIGINS: http://localhost:5173
+      AUTH_HOOKS_URL: http://fake-backend:3200/auth-hooks
+      AUTH_HOOKS_SECRET: dev-hooks-secret-change-me
+      NATIVE_REDIRECT_URLS: authkit-dev://auth/callback,https://localhost/native/callback
+      GOOGLE_CLIENT_IDS: contract-google-web
+      GOOGLE_CLIENT_SECRET: contract-google-secret
+      CLIENT_IP_HEADER: x-forwarded-for
+      RATE_LIMIT_EMAIL_MAX: "2"
+      RATE_LIMIT_NATIVE_MAX: "2"
+    ports:
+      - "${AUTH_STRICT_PORT:-3101}:3000"

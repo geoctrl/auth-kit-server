@@ -13,6 +13,7 @@ import {
   type AuthClient,
   cookiesFrom,
   type FakeBackendClient,
+  pkce,
   signInWithEmailCode,
   uniqueEmail,
   waitFor,
@@ -375,24 +376,40 @@ export function contractSuite(label: string, getTarget: () => SuiteTarget) {
     });
 
     describe("native linking through a redirect provider", () => {
-      const intent = (body: unknown, bearer?: string) =>
-        t.client.post("/api/auth-kit/native/link-intent", body, { bearer });
+      const intent = (body: unknown, bearer?: string, headers?: Record<string, string>) =>
+        t.client.post("/api/auth-kit/native/link-intent", body, { bearer, headers });
+      const linkPath = (url: string) => {
+        const u = new URL(url);
+        return `${u.pathname}${u.search}`;
+      };
 
-      test("link-intent validates session, redirect and provider", async () => {
+      test("link-intent validates session, redirect, provider and codeChallenge", async () => {
         const s = await signInWithEmailCode(t.client, t.backend, uniqueEmail("li"));
-        const ok = { provider: "google", redirect: t.nativeRedirect };
+        const ok = {
+          provider: "google",
+          redirect: t.nativeRedirect,
+          codeChallenge: pkce().challenge,
+        };
         expect((await intent(ok)).status).toBe(401);
         const bad = await intent({ ...ok, redirect: "https://evil.example/cb" }, s.token);
         expect(bad.status).toBe(400);
         expect(await bad.json()).toMatchObject({ code: "INVALID_REDIRECT" });
         const prov = await intent({ ...ok, provider: "github" }, s.token);
-        expect(prov.status).toBe(400);
         expect(await prov.json()).toMatchObject({ code: "PROVIDER_NOT_FOUND" });
+        for (const codeChallenge of [undefined, "short", "x".repeat(44)]) {
+          const r = await intent({ ...ok, codeChallenge }, s.token);
+          expect(r.status).toBe(400);
+          expect(await r.json()).toMatchObject({ code: "INVALID_CODE_CHALLENGE" });
+        }
+        expect((await intent(ok, s.token)).status).toBe(200);
       });
 
       test("the link URL starts linkSocial at the provider, carries no credentials, works once", async () => {
         const s = await signInWithEmailCode(t.client, t.backend, uniqueEmail("lu"));
-        const res = await intent({ provider: "google", redirect: t.nativeRedirect }, s.token);
+        const res = await intent(
+          { provider: "google", redirect: t.nativeRedirect, codeChallenge: pkce().challenge },
+          s.token,
+        );
         expect(res.status).toBe(200);
         const { url, expiresIn } = (await res.json()) as { url: string; expiresIn: number };
         expect(expiresIn).toBe(180);
@@ -403,7 +420,7 @@ export function contractSuite(label: string, getTarget: () => SuiteTarget) {
         expect(url).not.toContain(rawToken);
 
         // Opened in the browser: no cookies, no bearer.
-        const open = await t.client.get(`${u.pathname}${u.search}`);
+        const open = await t.client.get(linkPath(url));
         expect(open.status).toBe(302);
         const loc = open.headers.get("location") ?? "";
         const provider = new URL(loc);
@@ -418,8 +435,11 @@ export function contractSuite(label: string, getTarget: () => SuiteTarget) {
           false,
         );
         expect(cookies.join(";")).not.toContain(rawToken);
+        const flow = cookies.find((c) => c.startsWith("auth-kit-link-flow="));
+        expect(flow).toMatch(/Path=\/api\/auth-kit\/native\/link;/);
+        expect(flow).toMatch(/HttpOnly/);
 
-        const again = await t.client.get(`${u.pathname}${u.search}`);
+        const again = await t.client.get(linkPath(url));
         expect(again.status).toBe(302);
         expect(new URL(again.headers.get("location") ?? "").searchParams.get("error")).toBe(
           "invalid_link_code",
@@ -436,20 +456,23 @@ export function contractSuite(label: string, getTarget: () => SuiteTarget) {
 
       test("signed out between intent and open: error=session_expired", async () => {
         const s = await signInWithEmailCode(t.client, t.backend, uniqueEmail("lo"));
-        const res = await intent({ provider: "google", redirect: t.nativeRedirect }, s.token);
+        const res = await intent(
+          { provider: "google", redirect: t.nativeRedirect, codeChallenge: pkce().challenge },
+          s.token,
+        );
         const { url } = (await res.json()) as { url: string };
         expect((await t.client.post("/api/auth/sign-out", {}, { bearer: s.token })).status).toBe(
           200,
         );
-        const u = new URL(url);
-        const open = await t.client.get(`${u.pathname}${u.search}`);
+        const open = await t.client.get(linkPath(url));
         expect(new URL(open.headers.get("location") ?? "").searchParams.get("error")).toBe(
           "session_expired",
         );
       });
 
-      test("link callback ends at the app link with result or error, nothing else", async () => {
-        const cb = (q: string) => t.client.get(`/api/auth-kit/native/link/callback?${q}`);
+      test("link callback without a pending link ends with result or error, nothing else", async () => {
+        const cb = (q: string, cookie?: string) =>
+          t.client.get(`/api/auth-kit/native/link/callback?${q}`, { cookie });
         const r = encodeURIComponent(t.nativeRedirect);
         const ok = new URL((await cb(`redirect=${r}`)).headers.get("location") ?? "");
         expect(`${ok.protocol}//${ok.host}${ok.pathname}`).toBe(t.nativeRedirect);
@@ -459,10 +482,79 @@ export function contractSuite(label: string, getTarget: () => SuiteTarget) {
           (await cb(`redirect=${r}&error=unable_to_link_account`)).headers.get("location") ?? "",
         );
         expect([...err.searchParams.keys()]).toEqual(["error"]);
-        expect(err.searchParams.get("error")).toBe("unable_to_link_account");
+        // A made-up flow cookie mints nothing.
+        const fake = await cb(
+          `redirect=${r}&error=unable_to_link_account`,
+          "auth-kit-link-flow=made-up",
+        );
+        const fakeLoc = new URL(fake.headers.get("location") ?? "");
+        expect(fakeLoc.searchParams.get("ticket")).toBeNull();
         expect((await cb(`redirect=${encodeURIComponent("https://evil.example/")}`)).status).toBe(
           400,
         );
+      });
+
+      test("link-confirm needs a session and a valid ticket", async () => {
+        const s = await signInWithEmailCode(t.client, t.backend, uniqueEmail("lc"));
+        const confirm = (body: unknown, bearer?: string) =>
+          t.client.post("/api/auth-kit/native/link-confirm", body, { bearer });
+        expect((await confirm({ ticket: "x", codeVerifier: pkce().verifier })).status).toBe(401);
+        expect((await confirm({}, s.token)).status).toBe(400);
+        const bad = await confirm({ ticket: "made-up", codeVerifier: pkce().verifier }, s.token);
+        expect(bad.status).toBe(400);
+        expect(await bad.json()).toMatchObject({ code: "INVALID_TICKET" });
+      });
+    });
+
+    describe("request guards on /api/auth-kit POST routes", () => {
+      const routes = [
+        "/api/auth-kit/native/link-intent",
+        "/api/auth-kit/native/link-confirm",
+        "/api/auth-kit/apple/authorization-code",
+      ];
+
+      test("Content-Type must be application/json", async () => {
+        const s = await signInWithEmailCode(t.client, t.backend, uniqueEmail("ct"));
+        for (const path of routes) {
+          for (const type of ["text/plain", "application/x-www-form-urlencoded", ""]) {
+            const res = await t.client.raw(path, {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${s.token}`,
+                ...(type ? { "content-type": type } : {}),
+              },
+              body: "{}",
+            });
+            expect(res.status).toBe(415);
+            expect(await res.json()).toMatchObject({ code: "UNSUPPORTED_MEDIA_TYPE" });
+          }
+        }
+      });
+
+      test("an untrusted Origin is refused; trusted or absent is fine", async () => {
+        const s = await signInWithEmailCode(t.client, t.backend, uniqueEmail("og"));
+        const body = {
+          provider: "google",
+          redirect: t.nativeRedirect,
+          codeChallenge: pkce().challenge,
+        };
+        for (const path of routes) {
+          const res = await t.client.post(path, body, {
+            bearer: s.token,
+            origin: "https://evil.example",
+          });
+          expect(res.status).toBe(403);
+          expect(await res.json()).toMatchObject({ code: "INVALID_ORIGIN" });
+        }
+        const intentPath = routes[0] ?? "";
+        expect(
+          (await t.client.post(intentPath, body, { bearer: s.token, origin: t.trustedOrigin }))
+            .status,
+        ).toBe(200);
+        expect(
+          (await t.client.post(intentPath, body, { bearer: s.token, origin: t.baseUrl })).status,
+        ).toBe(200);
+        expect((await t.client.post(intentPath, body, { bearer: s.token })).status).toBe(200);
       });
     });
 

@@ -1,4 +1,4 @@
-export const VERSION = "0.1.2";
+export const VERSION = "0.1.3";
 
 export type EmailTransport = "hook" | "console";
 
@@ -40,10 +40,17 @@ export interface Config {
     max: number;
     emailWindow: number;
     emailMax: number;
+    /** /api/auth-kit/* routes, per client IP and route. */
+    nativeWindow: number;
+    nativeMax: number;
   };
   deleteAccountConfirm: "none" | "email";
   /** Header a trusted proxy sets with the client IP (e.g. x-forwarded-for); unset = socket address. */
   clientIpHeader: string | undefined;
+  /** For X-Forwarded-For: which entry from the right is the client (1 = rightmost). */
+  clientIpProxyDepth: number;
+  /** Non-fatal problems to log at startup. */
+  warnings: string[];
 }
 
 export class ConfigError extends Error {}
@@ -128,6 +135,20 @@ export function loadConfig(env: Env = process.env): Config {
       ? { clientIds: googleIds, clientSecret: env.GOOGLE_CLIENT_SECRET || undefined }
       : undefined;
 
+  const depth = int(env, "CLIENT_IP_PROXY_DEPTH", 1);
+  if (depth < 1) throw new ConfigError("CLIENT_IP_PROXY_DEPTH must be at least 1");
+
+  const nativeRedirectUrls = list(env.NATIVE_REDIRECT_URLS);
+  const warnings: string[] = [];
+  const customSchemes = nativeRedirectUrls.filter((u) => !/^https:\/\//i.test(u));
+  if (production && customSchemes.length > 0) {
+    warnings.push(
+      `NATIVE_REDIRECT_URLS has non-https entries (${customSchemes.join(", ")}). Another app can ` +
+        "register a custom scheme and receive one-time tokens and link tickets meant for yours. " +
+        "Use https universal links / verified app links.",
+    );
+  }
+
   const rpId = env.PASSKEY_RP_ID || new URL(baseUrl).hostname;
   const passkeyOrigins = list(env.PASSKEY_ORIGINS);
 
@@ -155,15 +176,19 @@ export function loadConfig(env: Env = process.env): Config {
       timeoutMs: int(env, "AUTH_HOOKS_TIMEOUT_MS", 5000),
     },
     emailTransport,
-    nativeRedirectUrls: list(env.NATIVE_REDIRECT_URLS),
+    nativeRedirectUrls,
     rateLimit: {
       enabled: env.RATE_LIMIT_ENABLED !== "false",
       window: int(env, "RATE_LIMIT_WINDOW", 60),
       max: int(env, "RATE_LIMIT_MAX", 100),
       emailWindow: int(env, "RATE_LIMIT_EMAIL_WINDOW", 60),
       emailMax: int(env, "RATE_LIMIT_EMAIL_MAX", 3),
+      nativeWindow: int(env, "RATE_LIMIT_NATIVE_WINDOW", 60),
+      nativeMax: int(env, "RATE_LIMIT_NATIVE_MAX", 10),
     },
     deleteAccountConfirm: env.DELETE_ACCOUNT_CONFIRM === "email" ? "email" : "none",
     clientIpHeader: env.CLIENT_IP_HEADER?.toLowerCase() || undefined,
+    clientIpProxyDepth: depth,
+    warnings,
   };
 }

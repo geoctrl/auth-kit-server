@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { signInWithEmailCode, uniqueEmail } from "../support/client.ts";
+import { pkce, signInWithEmailCode, uniqueEmail } from "../support/client.ts";
 import { createHarness } from "../support/harness.ts";
 
 describe("delete-user behaviour", () => {
@@ -129,7 +129,11 @@ describe("native link code expiry", () => {
     const s = await signInWithEmailCode(h.client, h.backend, uniqueEmail("exp"));
     const res = await h.client.post(
       "/api/auth-kit/native/link-intent",
-      { provider: "google", redirect: "authkit-test://auth/callback" },
+      {
+        provider: "google",
+        redirect: "authkit-test://auth/callback",
+        codeChallenge: pkce().challenge,
+      },
       { bearer: s.token },
     );
     const u = new URL(((await res.json()) as { url: string }).url);

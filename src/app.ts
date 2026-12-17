@@ -1,20 +1,39 @@
-import { createHash, randomBytes } from "node:crypto";
+import { isIP } from "node:net";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import { decodeJwt } from "jose";
 import { type AuthKit, CLIENT_IP_HEADER, EMAIL_SEND_FAILED, requestState } from "./auth.ts";
 import { type Config, VERSION } from "./config.ts";
 import { consoleLogger, type Logger } from "./hooks.ts";
 import { isAllowedRedirect, withParam } from "./native.ts";
+import {
+  decryptJson,
+  encryptJson,
+  ids,
+  isValidChallenge,
+  isValidVerifier,
+  LINK_CODE_TTL_S,
+  LINK_FLOW_COOKIE,
+  LINK_FLOW_COOKIE_PATH,
+  LINK_FLOW_TTL_S,
+  LINK_TICKET_TTL_S,
+  type LinkFlow,
+  type PendingLink,
+  putJson,
+  random,
+  s256,
+  takeJson,
+} from "./native-link.ts";
 
-export const LINK_CODE_TTL_S = 180;
+export { LINK_CODE_TTL_S };
+
 const EXPOSED_HEADERS = "set-auth-token, set-auth-jwt";
 
 function json(body: unknown, status = 200, headers?: HeadersInit): Response {
   return Response.json(body, { status, headers });
 }
 
-function errorJson(status: number, code: string, message: string): Response {
-  return json({ code, message }, status);
+function errorJson(status: number, code: string, message: string, headers?: HeadersInit): Response {
+  return json({ code, message }, status, headers);
 }
 
 function redirect(location: string, headers?: Headers): Response {
@@ -24,13 +43,68 @@ function redirect(location: string, headers?: Headers): Response {
   return new Response(null, { status: 302, headers: h });
 }
 
-function withClientIp(req: Request, proxyHeader: string | undefined, socketIp?: string): Request {
-  const fromProxy = proxyHeader ? req.headers.get(proxyHeader)?.split(",")[0]?.trim() : undefined;
-  const ip = fromProxy || socketIp;
+/**
+ * The client IP, from a trusted proxy header when CLIENT_IP_HEADER is set, else the socket.
+ * X-Forwarded-For is appended to by each proxy, so only entries from the right are trustworthy:
+ * we take the CLIENT_IP_PROXY_DEPTH-th from the right. Other headers (cf-connecting-ip,
+ * x-real-ip) are single values set by the proxy. Anything that isn't an IP falls back to the
+ * socket address.
+ */
+export function resolveClientIp(
+  headers: Headers,
+  proxyHeader: string | undefined,
+  depth: number,
+  socketIp?: string,
+): string | undefined {
+  if (!proxyHeader) return socketIp;
+  const raw = headers.get(proxyHeader);
+  if (!raw) return socketIp;
+  let candidate: string | undefined;
+  if (proxyHeader === "x-forwarded-for") {
+    const parts = raw.split(",").map((p) => p.trim());
+    candidate = parts.length >= depth ? parts[parts.length - depth] : undefined;
+  } else {
+    candidate = raw.trim();
+  }
+  return candidate && isIP(candidate) ? candidate : socketIp;
+}
+
+function withClientIp(req: Request, config: Config, socketIp?: string): Request {
+  const ip = resolveClientIp(
+    req.headers,
+    config.clientIpHeader,
+    config.clientIpProxyDepth,
+    socketIp,
+  );
   const headers = new Headers(req.headers);
   headers.delete(CLIENT_IP_HEADER);
   if (ip) headers.set(CLIENT_IP_HEADER, ip);
   return new Request(req, { headers });
+}
+
+/** Fixed-window limiter for our own routes, in memory (one service instance per app). */
+export class WindowLimiter {
+  private readonly hits = new Map<string, { count: number; resetAt: number }>();
+  constructor(
+    private readonly windowS: number,
+    private readonly max: number,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /** Seconds to wait, or 0 when allowed. */
+  take(key: string): number {
+    const now = this.now();
+    if (this.hits.size > 10_000) {
+      for (const [k, v] of this.hits) if (v.resetAt <= now) this.hits.delete(k);
+    }
+    const hit = this.hits.get(key);
+    if (!hit || hit.resetAt <= now) {
+      this.hits.set(key, { count: 1, resetAt: now + this.windowS * 1000 });
+      return 0;
+    }
+    hit.count += 1;
+    return hit.count > this.max ? Math.ceil((hit.resetAt - now) / 1000) : 0;
+  }
 }
 
 export function createApp(kit: AuthKit, config: Config, logger: Logger = consoleLogger) {
@@ -125,16 +199,7 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
     return redirect(withParam(appLink, "token", token));
   }
 
-  // --- Native linking through a redirect provider -------------------------------------------
-  // 1. POST /api/auth-kit/native/link-intent {provider, redirect} (bearer) -> {url, expiresIn}
-  // 2. The app opens `url` in ASWebAuthenticationSession / a Custom Tab. GET .../native/link
-  //    consumes the single-use code and starts Better Auth's linkSocial for that user.
-  // 3. The provider returns to /api/auth/callback/<provider>; Better Auth links the account and
-  //    redirects to .../native/link/callback, which ends at the app link with ?result=linked or
-  //    ?error=<code>. No credential is ever in a URL; the code is hashed at rest and lasts 3 min.
-
-  const linkCodeId = (code: string) =>
-    `auth-kit-link:${createHash("sha256").update(code).digest("base64url")}`;
+  // --- Native linking through a redirect provider (flow: see native-link.ts) ---------------
 
   interface LinkIntent {
     userId: string;
@@ -142,17 +207,27 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
     sessionToken: string;
     provider: string;
     redirect: string;
+    codeChallenge: string;
   }
+
+  const secureCookie = config.baseUrl.startsWith("https://");
+  const flowCookie = (value: string, maxAge: number) =>
+    `${LINK_FLOW_COOKIE}=${value}; Path=${LINK_FLOW_COOKIE_PATH}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secureCookie ? "; Secure" : ""}`;
+  const readCookie = (req: Request, name: string) =>
+    (req.headers.get("cookie") ?? "")
+      .split(";")
+      .map((c) => c.trim().split("="))
+      .find(([k]) => k === name)?.[1];
 
   async function nativeLinkIntent(req: Request): Promise<Response> {
     const session = await auth.api.getSession({ headers: req.headers });
     if (!session) return errorJson(401, "UNAUTHORIZED", "Unauthorized");
-    let body: { provider?: unknown; redirect?: unknown };
-    try {
-      body = (await req.json()) as typeof body;
-    } catch {
-      return errorJson(400, "INVALID_BODY", "body must be JSON");
-    }
+    const body = await readJsonBody<{
+      provider?: unknown;
+      redirect?: unknown;
+      codeChallenge?: unknown;
+    }>(req);
+    if (!body) return errorJson(400, "INVALID_BODY", "body must be a JSON object");
     const provider = typeof body.provider === "string" ? body.provider : "";
     const appLink = typeof body.redirect === "string" ? body.redirect : "";
     if (!isAllowedRedirect(appLink, config.nativeRedirectUrls)) {
@@ -160,21 +235,25 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
     }
     if (!providers.has(provider))
       return errorJson(400, "PROVIDER_NOT_FOUND", "provider is not enabled");
+    if (!isValidChallenge(body.codeChallenge)) {
+      return errorJson(
+        400,
+        "INVALID_CODE_CHALLENGE",
+        "codeChallenge must be base64url(SHA-256(codeVerifier)), 43 characters",
+      );
+    }
 
-    const code = randomBytes(32).toString("base64url");
+    const code = random();
     const intent: LinkIntent = {
       userId: session.user.id,
       // Encrypted at rest; only this server can turn it back into the session token.
       sessionToken: await symmetricEncrypt({ key: config.secret, data: session.session.token }),
       provider,
       redirect: appLink,
+      codeChallenge: body.codeChallenge,
     };
     const ctx = await auth.$context;
-    await ctx.internalAdapter.createVerificationValue({
-      identifier: linkCodeId(code),
-      value: JSON.stringify(intent),
-      expiresAt: new Date(Date.now() + LINK_CODE_TTL_S * 1000),
-    });
+    await putJson(ctx.internalAdapter, ids.code(code), intent, LINK_CODE_TTL_S);
     const linkUrl = new URL(`${config.baseUrl}/api/auth-kit/native/link`);
     linkUrl.searchParams.set("code", code);
     linkUrl.searchParams.set("redirect", appLink);
@@ -190,12 +269,8 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
 
     const code = url.searchParams.get("code") ?? "";
     const ctx = await auth.$context;
-    const stored = code
-      ? await ctx.internalAdapter.consumeVerificationValue(linkCodeId(code))
-      : null;
-    if (!stored || new Date(stored.expiresAt) < new Date())
-      return fail(fallback, "invalid_link_code");
-    const intent = JSON.parse(stored.value) as LinkIntent;
+    const intent = code ? await takeJson<LinkIntent>(ctx.internalAdapter, ids.code(code)) : null;
+    if (!intent) return fail(fallback, "invalid_link_code");
     // Re-check: the allow-list may have changed since the intent was made.
     if (!isAllowedRedirect(intent.redirect, config.nativeRedirectUrls)) {
       return errorJson(400, "INVALID_REDIRECT", "redirect is not an allowed app link");
@@ -228,25 +303,98 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
       });
       return fail(intent.redirect, "link_failed");
     }
-    if (!result.response?.url) return fail(intent.redirect, "link_failed");
+    const providerUrl = result.response?.url;
+    const state = providerUrl ? new URL(providerUrl).searchParams.get("state") : null;
+    if (!providerUrl || !state) return fail(intent.redirect, "link_failed");
+
+    // Remember the flow by its OAuth state so the account hook can hold the link back.
+    const flowId = random();
+    const flow: LinkFlow = {
+      flowId,
+      userId: intent.userId,
+      codeChallenge: intent.codeChallenge,
+      redirect: intent.redirect,
+    };
+    await putJson(ctx.internalAdapter, ids.state(state), flow, LINK_FLOW_TTL_S);
+
     const out = new Headers();
     for (const cookie of result.headers.getSetCookie()) {
       // Only the OAuth state cookies go to the browser, never a session cookie.
       if (/session_token|session_data|dont_remember/.test(cookie.split("=")[0] ?? "")) continue;
       out.append("set-cookie", cookie);
     }
-    return redirect(result.response.url, out);
+    out.append("set-cookie", flowCookie(flowId, LINK_FLOW_TTL_S));
+    return redirect(providerUrl, out);
   }
 
-  function nativeLinkCallback(url: URL): Response {
+  async function nativeLinkCallback(req: Request, url: URL): Promise<Response> {
     const appLink = url.searchParams.get("redirect") ?? "";
     if (!isAllowedRedirect(appLink, config.nativeRedirectUrls)) {
       return errorJson(400, "INVALID_REDIRECT", "redirect is not an allowed app link");
     }
+    const out = new Headers();
+    const flowId = readCookie(req, LINK_FLOW_COOKIE);
+    if (flowId) {
+      out.append("set-cookie", flowCookie("", 0));
+      const ctx = await auth.$context;
+      const sealed = await takeJson<string>(ctx.internalAdapter, ids.pending(flowId));
+      if (sealed) {
+        const pending = await decryptJson<PendingLink>(config.secret, sealed);
+        // The ticket goes only to the app link registered for this flow.
+        if (pending && pending.redirect === appLink) {
+          const ticket = random();
+          await putJson(ctx.internalAdapter, ids.ticket(ticket), sealed, LINK_TICKET_TTL_S);
+          const to = withParam(withParam(appLink, "result", "pending"), "ticket", ticket);
+          return redirect(to, out);
+        }
+      }
+    }
     const error = url.searchParams.get("error");
+    // No pending link and no error: the account was already linked to this user (tokens refreshed).
     return redirect(
       error ? withParam(appLink, "error", error) : withParam(appLink, "result", "linked"),
+      out,
     );
+  }
+
+  async function nativeLinkConfirm(req: Request): Promise<Response> {
+    const session = await auth.api.getSession({ headers: req.headers });
+    if (!session) return errorJson(401, "UNAUTHORIZED", "Unauthorized");
+    const body = await readJsonBody<{ ticket?: unknown; codeVerifier?: unknown }>(req);
+    if (!body || typeof body.ticket !== "string" || !body.ticket) {
+      return errorJson(400, "INVALID_BODY", "ticket and codeVerifier are required");
+    }
+    const ctx = await auth.$context;
+    // Single use: a wrong verifier or user burns the ticket.
+    const sealed = await takeJson<string>(ctx.internalAdapter, ids.ticket(body.ticket));
+    const pending = sealed ? await decryptJson<PendingLink>(config.secret, sealed) : null;
+    if (!pending) return errorJson(400, "INVALID_TICKET", "ticket is invalid, used or expired");
+    if (!isValidVerifier(body.codeVerifier) || s256(body.codeVerifier) !== pending.codeChallenge) {
+      return errorJson(403, "INVALID_CODE_VERIFIER", "codeVerifier doesn't match the link intent");
+    }
+    if (session.user.id !== pending.userId) {
+      return errorJson(403, "USER_MISMATCH", "the link was started by a different user");
+    }
+    const acc = pending.account;
+    const providerId = String(acc.providerId);
+    const accountId = String(acc.accountId);
+    const existing = (await ctx.internalAdapter.findAccounts(pending.userId)).find(
+      (a) => a.providerId === providerId && a.accountId === accountId,
+    );
+    if (!existing) {
+      const owner = await ctx.internalAdapter.findAccountByKey({ providerId, accountId });
+      if (owner) {
+        return errorJson(409, "ACCOUNT_ALREADY_LINKED", "this sign-in is linked to another user");
+      }
+      const dates = ["accessTokenExpiresAt", "refreshTokenExpiresAt", "createdAt", "updatedAt"];
+      const data: Record<string, unknown> = { ...acc, userId: pending.userId };
+      for (const k of dates) if (typeof data[k] === "string") data[k] = new Date(data[k] as string);
+      delete data.id;
+      await ctx.internalAdapter.createAccount(
+        data as Parameters<typeof ctx.internalAdapter.createAccount>[0],
+      );
+    }
+    return json({ linked: true, providerId });
   }
 
   async function appleAuthorizationCode(req: Request): Promise<Response> {
@@ -254,13 +402,9 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
       return errorJson(404, "PROVIDER_NOT_FOUND", "Apple is not enabled");
     const session = await auth.api.getSession({ headers: req.headers });
     if (!session) return errorJson(401, "UNAUTHORIZED", "Unauthorized");
-    let code: unknown;
-    let clientId: unknown;
-    try {
-      ({ code, clientId } = (await req.json()) as { code?: unknown; clientId?: unknown });
-    } catch {
-      return errorJson(400, "INVALID_BODY", "body must be JSON");
-    }
+    const body = await readJsonBody<{ code?: unknown; clientId?: unknown }>(req);
+    if (!body) return errorJson(400, "INVALID_BODY", "body must be a JSON object");
+    const { code, clientId } = body;
     if (typeof code !== "string" || !code)
       return errorJson(400, "INVALID_BODY", "code is required");
     const bundleIds = config.apple.bundleIds;
@@ -293,11 +437,51 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
     return json({ ok: true });
   }
 
+  async function readJsonBody<T extends object>(req: Request): Promise<T | null> {
+    try {
+      const v = (await req.json()) as unknown;
+      return v && typeof v === "object" && !Array.isArray(v) ? (v as T) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const trustedOrigins = new Set([new URL(config.baseUrl).origin, ...corsOrigins]);
+  const limiter = new WindowLimiter(config.rateLimit.nativeWindow, config.rateLimit.nativeMax);
+
+  /** Our own POST routes: JSON only; an Origin header, if sent, must be trusted. */
+  function guardPost(req: Request): Response | null {
+    const type = (req.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+    if (type !== "application/json") {
+      return errorJson(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");
+    }
+    const origin = req.headers.get("origin");
+    if (origin !== null && !trustedOrigins.has(origin)) {
+      return errorJson(403, "INVALID_ORIGIN", "Origin is not trusted");
+    }
+    return null;
+  }
+
   async function route(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const { pathname } = url;
     if (pathname === "/health" && req.method === "GET") return json({ ok: true, version: VERSION });
     if (pathname.startsWith("/api/auth/")) return authHandler(req);
+    if (pathname.startsWith("/api/auth-kit/")) {
+      if (config.rateLimit.enabled) {
+        const ip = req.headers.get(CLIENT_IP_HEADER) ?? "unknown";
+        const wait = limiter.take(`${ip}|${pathname}`);
+        if (wait > 0) {
+          return errorJson(429, "TOO_MANY_REQUESTS", "Too many requests. Try again later.", {
+            "retry-after": String(wait),
+          });
+        }
+      }
+      if (req.method === "POST") {
+        const refused = guardPost(req);
+        if (refused) return refused;
+      }
+    }
     if (pathname === "/api/auth-kit/native/start" && req.method === "GET")
       return nativeStart(req, url);
     if (pathname === "/api/auth-kit/native/callback" && req.method === "GET")
@@ -307,7 +491,10 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
     }
     if (pathname === "/api/auth-kit/native/link" && req.method === "GET") return nativeLink(url);
     if (pathname === "/api/auth-kit/native/link/callback" && req.method === "GET") {
-      return nativeLinkCallback(url);
+      return nativeLinkCallback(req, url);
+    }
+    if (pathname === "/api/auth-kit/native/link-confirm" && req.method === "POST") {
+      return nativeLinkConfirm(req);
     }
     if (pathname === "/api/auth-kit/apple/authorization-code" && req.method === "POST") {
       return appleAuthorizationCode(req);
@@ -319,7 +506,7 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
     /** `socketIp` is the peer address; used unless CLIENT_IP_HEADER names a trusted proxy header. */
     async fetch(incoming: Request, socketIp?: string): Promise<Response> {
       if (incoming.method === "OPTIONS") return preflight(incoming);
-      const req = withClientIp(incoming, config.clientIpHeader, socketIp);
+      const req = withClientIp(incoming, config, socketIp);
       try {
         return applyCors(req, await route(req));
       } catch (err) {

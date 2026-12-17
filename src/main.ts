@@ -15,6 +15,7 @@ export function bootstrap(env = process.env) {
 
 const command = process.argv[2] ?? "serve";
 const { config, pool, kit } = bootstrap();
+for (const warning of config.warnings) consoleLogger.warn(warning);
 
 if (command === "migrate") {
   await migrate(kit, pool, config.databaseSchema, consoleLogger);
