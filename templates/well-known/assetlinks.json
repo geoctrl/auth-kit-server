@@ -6,7 +6,7 @@
     ],
     "target": {
       "namespace": "android_app",
-      "package_name": "app.fullplate.android",
+      "package_name": "app.fullplate",
       "sha256_cert_fingerprints": [
         "REPLACE:WITH:DEBUG:SHA256:FINGERPRINT",
         "REPLACE:WITH:RELEASE:SHA256:FINGERPRINT"

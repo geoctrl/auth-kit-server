@@ -121,3 +121,26 @@ describe("routing", () => {
     );
   });
 });
+
+describe("native link code expiry", () => {
+  test("a link code older than 3 minutes is refused", async () => {
+    const { setSystemTime } = await import("bun:test");
+    const h = createHarness();
+    const s = await signInWithEmailCode(h.client, h.backend, uniqueEmail("exp"));
+    const res = await h.client.post(
+      "/api/auth-kit/native/link-intent",
+      { provider: "google", redirect: "authkit-test://auth/callback" },
+      { bearer: s.token },
+    );
+    const u = new URL(((await res.json()) as { url: string }).url);
+    try {
+      setSystemTime(new Date(Date.now() + 181_000));
+      const open = await h.client.get(`${u.pathname}${u.search}`);
+      expect(new URL(open.headers.get("location") ?? "").searchParams.get("error")).toBe(
+        "invalid_link_code",
+      );
+    } finally {
+      setSystemTime();
+    }
+  });
+});

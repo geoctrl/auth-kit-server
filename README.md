@@ -19,9 +19,9 @@ Requires Bun 1.3.10+ and Docker.
 ### Image and local stack
 
 ```sh
-docker build -t auth-kit-server:0.1.1 .
+docker build -t auth-kit-server:0.1.2 .
 docker compose -p authkit-server up -d --wait
-curl localhost:3100/health    # {"ok":true,"version":"0.1.1"}
+curl localhost:3100/health    # {"ok":true,"version":"0.1.2"}
 ```
 
 `compose.yaml` runs `postgres:17`, `auth` (the image) and `fake-backend`. Host ports come from `AUTH_PORT` (3100), `BACKEND_PORT` (3200) and `PG_PORT` (5434), so several stacks can run side by side with different `-p` project names. `AUTH_KIT_IMAGE` picks the image tag.
@@ -37,7 +37,7 @@ curl localhost:3100/health    # {"ok":true,"version":"0.1.1"}
 | `GET /test/sign-up-checks`         | `can-sign-up` bodies received                                               |
 | `POST /test/reset`                 | clear everything                                                            |
 
-The container runs pending migrations and then serves. `docker run ... auth-kit-server:0.1.1 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
+The container runs pending migrations and then serves. `docker run ... auth-kit-server:0.1.2 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
 
 ## Configure
 
@@ -104,6 +104,19 @@ Better Auth checks the `Origin` header only on POSTs that carry a `Cookie` heade
 ### Native redirect handoff
 
 Open `GET /api/auth-kit/native/start?provider=<apple|google>&redirect=<app link>` in `ASWebAuthenticationSession` / a Custom Tab. After the provider, the browser lands on `<app link>?token=<one-time token>` (or `?error=<code>`). Swap it with `POST /api/auth/one-time-token/verify {token}` → session and `set-auth-token`. Tokens are single-use and last 3 minutes. `redirect` must match `NATIVE_REDIRECT_URLS` (same scheme and host, path prefix); otherwise `400 INVALID_REDIRECT`.
+
+### Native linking through a redirect provider (since 0.1.2)
+
+Lets a signed-in native app link a provider that has no native SDK on that platform (Apple on Android, or any redirect-only provider) in `ASWebAuthenticationSession` / a Custom Tab.
+
+1. `POST /api/auth-kit/native/link-intent {provider, redirect}` with `Authorization: Bearer <session token>` → `200 {url, expiresIn: 180}`. `redirect` must match `NATIVE_REDIRECT_URLS`. Errors: `401`, `400 INVALID_REDIRECT`, `400 PROVIDER_NOT_FOUND`.
+2. Open `url` in the browser session. It holds a single-use code (3 minutes, bound to this user and session, stored hashed; the session token is kept encrypted server-side, never in the URL). The server starts Better Auth's link flow and sends the browser to the provider. The browser gets only the OAuth state cookie, no session cookie.
+3. The provider returns to `/api/auth/callback/<provider>`. Better Auth links the account to the user, then the browser ends at the app link:
+   - `<redirect>?result=linked`, or
+   - `<redirect>?error=<code>`: `invalid_link_code` (used, expired or unknown), `session_expired` (signed out since step 1), `link_failed`, or Better Auth's own codes such as `unable_to_link_account` (provider says the email is unverified) and `account_already_linked_to_different_user`.
+4. Refresh `GET /api/auth/list-accounts` to show the result. The app link carries no credentials, so treat `result=linked` as a hint, not proof.
+
+A bad code with a redirect that isn't allow-listed answers `400` JSON instead of redirecting. Linking needs a provider email marked verified; the email may differ from the user's.
 
 ### Account deletion
 

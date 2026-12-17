@@ -1,11 +1,11 @@
 {
   "webcredentials": {
-    "apps": ["TEAMID.app.fullplate.ios"]
+    "apps": ["4CR4WMSYBP.app.fullplate"]
   },
   "applinks": {
     "details": [
       {
-        "appIDs": ["TEAMID.app.fullplate.ios"],
+        "appIDs": ["4CR4WMSYBP.app.fullplate"],
         "components": [{ "/": "/native/callback*" }]
       }
     ]

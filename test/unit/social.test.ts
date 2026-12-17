@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { exportPKCS8, exportSPKI, generateKeyPair, importSPKI, jwtVerify } from "jose";
 import { AppleClientSecrets, SECRET_LIFETIME_S, SECRET_REFRESH_BEFORE_S } from "../../src/apple.ts";
 import type { AppleConfig } from "../../src/config.ts";
-import { signInWithEmailCode, uniqueEmail } from "../support/client.ts";
+import { cookiesFrom, signInWithEmailCode, uniqueEmail } from "../support/client.ts";
 import { createHarness } from "../support/harness.ts";
 
 const { privateKey, publicKey } = await generateKeyPair("ES256", { extractable: true });
@@ -337,5 +337,93 @@ describe("AppleClientSecrets rotation", () => {
   test("one secret per client id", async () => {
     const s = new AppleClientSecrets(cfg);
     expect(await s.get(SERVICE_ID)).not.toBe(await s.get(BUNDLE_ID));
+  });
+});
+
+describe("native linking end to end (Google token endpoint mocked)", () => {
+  async function runLink(profile: { id: string; email: string; emailVerified: boolean }) {
+    const h = createHarness({
+      socialOverrides: {
+        google: {
+          getUserInfo: async () => ({
+            user: { ...profile, name: "Linked", image: undefined },
+            data: { sub: profile.id, email: profile.email },
+          }),
+        },
+      },
+    });
+    const s = await signInWithEmailCode(h.client, h.backend, uniqueEmail("e2e"));
+    const intent = await h.client.post(
+      "/api/auth-kit/native/link-intent",
+      { provider: "google", redirect: "authkit-test://auth/callback" },
+      { bearer: s.token },
+    );
+    const link = new URL(((await intent.json()) as { url: string }).url);
+
+    // Browser: open the link URL, keep its cookies.
+    const open = await h.client.get(`${link.pathname}${link.search}`);
+    const browserCookies = cookiesFrom(open);
+    const state = new URL(open.headers.get("location") ?? "").searchParams.get("state") ?? "";
+
+    // Provider sends the browser back with a code; Better Auth swaps it at Google (mocked).
+    const realFetch = globalThis.fetch;
+    const tokenCalls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (u.startsWith("https://oauth2.googleapis.com/token")) {
+        tokenCalls.push(u);
+        return Response.json({ access_token: "g-access", token_type: "Bearer", expires_in: 3600 });
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+    let cb: Response;
+    try {
+      cb = await h.client.get(
+        `/api/auth/callback/google?code=provider-code&state=${encodeURIComponent(state)}`,
+        {
+          cookie: browserCookies,
+        },
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(tokenCalls).toHaveLength(1);
+    expect(cb.status).toBe(302);
+    expect(cb.headers.getSetCookie().some((c) => c.startsWith("better-auth.session_token="))).toBe(
+      false,
+    );
+    const next = new URL(cb.headers.get("location") ?? "");
+    expect(next.pathname).toBe("/api/auth-kit/native/link/callback");
+    const end = await h.client.get(`${next.pathname}${next.search}`);
+    const appLink = new URL(end.headers.get("location") ?? "");
+    const accounts = (await (
+      await h.client.get("/api/auth/list-accounts", { bearer: s.token })
+    ).json()) as {
+      providerId: string;
+    }[];
+    return { appLink, accounts };
+  }
+
+  test("links Google to the signed-in user and ends at the app link with result=linked", async () => {
+    const { appLink, accounts } = await runLink({
+      id: "g-native",
+      email: uniqueEmail("other"),
+      emailVerified: true,
+    });
+    expect(appLink.protocol).toBe("authkit-test:");
+    expect(appLink.searchParams.get("result")).toBe("linked");
+    expect([...appLink.searchParams.keys()]).toEqual(["result"]);
+    expect(accounts.map((a) => a.providerId)).toEqual(["google"]);
+  });
+
+  test("provider says the email is unverified: error at the app link, nothing linked", async () => {
+    const { appLink, accounts } = await runLink({
+      id: "g-unv",
+      email: uniqueEmail("unv"),
+      emailVerified: false,
+    });
+    expect(appLink.searchParams.get("error")).toBe("unable_to_link_account");
+    expect(appLink.searchParams.get("result")).toBeNull();
+    expect(accounts).toEqual([]);
   });
 });

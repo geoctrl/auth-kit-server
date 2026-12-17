@@ -374,6 +374,98 @@ export function contractSuite(label: string, getTarget: () => SuiteTarget) {
       });
     });
 
+    describe("native linking through a redirect provider", () => {
+      const intent = (body: unknown, bearer?: string) =>
+        t.client.post("/api/auth-kit/native/link-intent", body, { bearer });
+
+      test("link-intent validates session, redirect and provider", async () => {
+        const s = await signInWithEmailCode(t.client, t.backend, uniqueEmail("li"));
+        const ok = { provider: "google", redirect: t.nativeRedirect };
+        expect((await intent(ok)).status).toBe(401);
+        const bad = await intent({ ...ok, redirect: "https://evil.example/cb" }, s.token);
+        expect(bad.status).toBe(400);
+        expect(await bad.json()).toMatchObject({ code: "INVALID_REDIRECT" });
+        const prov = await intent({ ...ok, provider: "github" }, s.token);
+        expect(prov.status).toBe(400);
+        expect(await prov.json()).toMatchObject({ code: "PROVIDER_NOT_FOUND" });
+      });
+
+      test("the link URL starts linkSocial at the provider, carries no credentials, works once", async () => {
+        const s = await signInWithEmailCode(t.client, t.backend, uniqueEmail("lu"));
+        const res = await intent({ provider: "google", redirect: t.nativeRedirect }, s.token);
+        expect(res.status).toBe(200);
+        const { url, expiresIn } = (await res.json()) as { url: string; expiresIn: number };
+        expect(expiresIn).toBe(180);
+        const u = new URL(url);
+        expect(u.origin).toBe(new URL(t.baseUrl).origin);
+        expect(u.pathname).toBe("/api/auth-kit/native/link");
+        const rawToken = s.token.split(".")[0] ?? "";
+        expect(url).not.toContain(rawToken);
+
+        // Opened in the browser: no cookies, no bearer.
+        const open = await t.client.get(`${u.pathname}${u.search}`);
+        expect(open.status).toBe(302);
+        const loc = open.headers.get("location") ?? "";
+        const provider = new URL(loc);
+        expect(provider.host).toBe("accounts.google.com");
+        expect(provider.searchParams.get("redirect_uri")).toBe(
+          `${t.baseUrl}/api/auth/callback/google`,
+        );
+        expect(provider.searchParams.get("state")).toBeString();
+        expect(loc).not.toContain(rawToken);
+        const cookies = open.headers.getSetCookie();
+        expect(cookies.some((c) => /session_token|session_data/.test(c.split("=")[0] ?? ""))).toBe(
+          false,
+        );
+        expect(cookies.join(";")).not.toContain(rawToken);
+
+        const again = await t.client.get(`${u.pathname}${u.search}`);
+        expect(again.status).toBe(302);
+        expect(new URL(again.headers.get("location") ?? "").searchParams.get("error")).toBe(
+          "invalid_link_code",
+        );
+      });
+
+      test("a bad code with a non-allow-listed redirect is a plain 400", async () => {
+        const res = await t.client.get(
+          `/api/auth-kit/native/link?code=nope&redirect=${encodeURIComponent("https://evil.example/cb")}`,
+        );
+        expect(res.status).toBe(400);
+        expect(res.headers.get("location")).toBeNull();
+      });
+
+      test("signed out between intent and open: error=session_expired", async () => {
+        const s = await signInWithEmailCode(t.client, t.backend, uniqueEmail("lo"));
+        const res = await intent({ provider: "google", redirect: t.nativeRedirect }, s.token);
+        const { url } = (await res.json()) as { url: string };
+        expect((await t.client.post("/api/auth/sign-out", {}, { bearer: s.token })).status).toBe(
+          200,
+        );
+        const u = new URL(url);
+        const open = await t.client.get(`${u.pathname}${u.search}`);
+        expect(new URL(open.headers.get("location") ?? "").searchParams.get("error")).toBe(
+          "session_expired",
+        );
+      });
+
+      test("link callback ends at the app link with result or error, nothing else", async () => {
+        const cb = (q: string) => t.client.get(`/api/auth-kit/native/link/callback?${q}`);
+        const r = encodeURIComponent(t.nativeRedirect);
+        const ok = new URL((await cb(`redirect=${r}`)).headers.get("location") ?? "");
+        expect(`${ok.protocol}//${ok.host}${ok.pathname}`).toBe(t.nativeRedirect);
+        expect([...ok.searchParams.keys()]).toEqual(["result"]);
+        expect(ok.searchParams.get("result")).toBe("linked");
+        const err = new URL(
+          (await cb(`redirect=${r}&error=unable_to_link_account`)).headers.get("location") ?? "",
+        );
+        expect([...err.searchParams.keys()]).toEqual(["error"]);
+        expect(err.searchParams.get("error")).toBe("unable_to_link_account");
+        expect((await cb(`redirect=${encodeURIComponent("https://evil.example/")}`)).status).toBe(
+          400,
+        );
+      });
+    });
+
     describe("account deletion", () => {
       test("POST /delete-user with a fresh bearer session deletes the user", async () => {
         const email = uniqueEmail("del");

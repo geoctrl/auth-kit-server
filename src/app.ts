@@ -1,9 +1,12 @@
+import { createHash, randomBytes } from "node:crypto";
+import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import { decodeJwt } from "jose";
 import { type AuthKit, CLIENT_IP_HEADER, EMAIL_SEND_FAILED, requestState } from "./auth.ts";
 import { type Config, VERSION } from "./config.ts";
 import { consoleLogger, type Logger } from "./hooks.ts";
 import { isAllowedRedirect, withParam } from "./native.ts";
 
+export const LINK_CODE_TTL_S = 180;
 const EXPOSED_HEADERS = "set-auth-token, set-auth-jwt";
 
 function json(body: unknown, status = 200, headers?: HeadersInit): Response {
@@ -122,6 +125,130 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
     return redirect(withParam(appLink, "token", token));
   }
 
+  // --- Native linking through a redirect provider -------------------------------------------
+  // 1. POST /api/auth-kit/native/link-intent {provider, redirect} (bearer) -> {url, expiresIn}
+  // 2. The app opens `url` in ASWebAuthenticationSession / a Custom Tab. GET .../native/link
+  //    consumes the single-use code and starts Better Auth's linkSocial for that user.
+  // 3. The provider returns to /api/auth/callback/<provider>; Better Auth links the account and
+  //    redirects to .../native/link/callback, which ends at the app link with ?result=linked or
+  //    ?error=<code>. No credential is ever in a URL; the code is hashed at rest and lasts 3 min.
+
+  const linkCodeId = (code: string) =>
+    `auth-kit-link:${createHash("sha256").update(code).digest("base64url")}`;
+
+  interface LinkIntent {
+    userId: string;
+    /** Encrypted with BETTER_AUTH_SECRET. */
+    sessionToken: string;
+    provider: string;
+    redirect: string;
+  }
+
+  async function nativeLinkIntent(req: Request): Promise<Response> {
+    const session = await auth.api.getSession({ headers: req.headers });
+    if (!session) return errorJson(401, "UNAUTHORIZED", "Unauthorized");
+    let body: { provider?: unknown; redirect?: unknown };
+    try {
+      body = (await req.json()) as typeof body;
+    } catch {
+      return errorJson(400, "INVALID_BODY", "body must be JSON");
+    }
+    const provider = typeof body.provider === "string" ? body.provider : "";
+    const appLink = typeof body.redirect === "string" ? body.redirect : "";
+    if (!isAllowedRedirect(appLink, config.nativeRedirectUrls)) {
+      return errorJson(400, "INVALID_REDIRECT", "redirect is not an allowed app link");
+    }
+    if (!providers.has(provider))
+      return errorJson(400, "PROVIDER_NOT_FOUND", "provider is not enabled");
+
+    const code = randomBytes(32).toString("base64url");
+    const intent: LinkIntent = {
+      userId: session.user.id,
+      // Encrypted at rest; only this server can turn it back into the session token.
+      sessionToken: await symmetricEncrypt({ key: config.secret, data: session.session.token }),
+      provider,
+      redirect: appLink,
+    };
+    const ctx = await auth.$context;
+    await ctx.internalAdapter.createVerificationValue({
+      identifier: linkCodeId(code),
+      value: JSON.stringify(intent),
+      expiresAt: new Date(Date.now() + LINK_CODE_TTL_S * 1000),
+    });
+    const linkUrl = new URL(`${config.baseUrl}/api/auth-kit/native/link`);
+    linkUrl.searchParams.set("code", code);
+    linkUrl.searchParams.set("redirect", appLink);
+    return json({ url: linkUrl.toString(), expiresIn: LINK_CODE_TTL_S });
+  }
+
+  async function nativeLink(url: URL): Promise<Response> {
+    const fallback = url.searchParams.get("redirect") ?? "";
+    const fail = (appLink: string, error: string) =>
+      isAllowedRedirect(appLink, config.nativeRedirectUrls)
+        ? redirect(withParam(appLink, "error", error))
+        : errorJson(400, error.toUpperCase(), "link code is invalid or expired");
+
+    const code = url.searchParams.get("code") ?? "";
+    const ctx = await auth.$context;
+    const stored = code
+      ? await ctx.internalAdapter.consumeVerificationValue(linkCodeId(code))
+      : null;
+    if (!stored || new Date(stored.expiresAt) < new Date())
+      return fail(fallback, "invalid_link_code");
+    const intent = JSON.parse(stored.value) as LinkIntent;
+    // Re-check: the allow-list may have changed since the intent was made.
+    if (!isAllowedRedirect(intent.redirect, config.nativeRedirectUrls)) {
+      return errorJson(400, "INVALID_REDIRECT", "redirect is not an allowed app link");
+    }
+    const sessionToken = await symmetricDecrypt({
+      key: config.secret,
+      data: intent.sessionToken,
+    }).catch(() => "");
+    const live = sessionToken ? await ctx.internalAdapter.findSession(sessionToken) : null;
+    if (!live || live.user.id !== intent.userId || new Date(live.session.expiresAt) < new Date()) {
+      return fail(intent.redirect, "session_expired");
+    }
+
+    const callback = `${config.baseUrl}/api/auth-kit/native/link/callback?redirect=${encodeURIComponent(intent.redirect)}`;
+    let result: { headers: Headers; response: { url?: string } | null };
+    try {
+      result = (await auth.api.linkSocialAccount({
+        body: {
+          provider: intent.provider,
+          callbackURL: callback,
+          errorCallbackURL: callback,
+          disableRedirect: true,
+        },
+        headers: new Headers({ authorization: `Bearer ${sessionToken}` }),
+        returnHeaders: true,
+      })) as typeof result;
+    } catch (err) {
+      logger.warn("native link start failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return fail(intent.redirect, "link_failed");
+    }
+    if (!result.response?.url) return fail(intent.redirect, "link_failed");
+    const out = new Headers();
+    for (const cookie of result.headers.getSetCookie()) {
+      // Only the OAuth state cookies go to the browser, never a session cookie.
+      if (/session_token|session_data|dont_remember/.test(cookie.split("=")[0] ?? "")) continue;
+      out.append("set-cookie", cookie);
+    }
+    return redirect(result.response.url, out);
+  }
+
+  function nativeLinkCallback(url: URL): Response {
+    const appLink = url.searchParams.get("redirect") ?? "";
+    if (!isAllowedRedirect(appLink, config.nativeRedirectUrls)) {
+      return errorJson(400, "INVALID_REDIRECT", "redirect is not an allowed app link");
+    }
+    const error = url.searchParams.get("error");
+    return redirect(
+      error ? withParam(appLink, "error", error) : withParam(appLink, "result", "linked"),
+    );
+  }
+
   async function appleAuthorizationCode(req: Request): Promise<Response> {
     if (!kit.apple || !config.apple)
       return errorJson(404, "PROVIDER_NOT_FOUND", "Apple is not enabled");
@@ -175,6 +302,13 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
       return nativeStart(req, url);
     if (pathname === "/api/auth-kit/native/callback" && req.method === "GET")
       return nativeCallback(req, url);
+    if (pathname === "/api/auth-kit/native/link-intent" && req.method === "POST") {
+      return nativeLinkIntent(req);
+    }
+    if (pathname === "/api/auth-kit/native/link" && req.method === "GET") return nativeLink(url);
+    if (pathname === "/api/auth-kit/native/link/callback" && req.method === "GET") {
+      return nativeLinkCallback(url);
+    }
     if (pathname === "/api/auth-kit/apple/authorization-code" && req.method === "POST") {
       return appleAuthorizationCode(req);
     }
