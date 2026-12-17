@@ -19,9 +19,9 @@ Requires Bun 1.3.10+ and Docker.
 ### Image and local stack
 
 ```sh
-docker build -t auth-kit-server:0.1.0 .
+docker build -t auth-kit-server:0.1.1 .
 docker compose -p authkit-server up -d --wait
-curl localhost:3100/health    # {"ok":true,"version":"0.1.0"}
+curl localhost:3100/health    # {"ok":true,"version":"0.1.1"}
 ```
 
 `compose.yaml` runs `postgres:17`, `auth` (the image) and `fake-backend`. Host ports come from `AUTH_PORT` (3100), `BACKEND_PORT` (3200) and `PG_PORT` (5434), so several stacks can run side by side with different `-p` project names. `AUTH_KIT_IMAGE` picks the image tag.
@@ -37,7 +37,7 @@ curl localhost:3100/health    # {"ok":true,"version":"0.1.0"}
 | `GET /test/sign-up-checks`         | `can-sign-up` bodies received                                               |
 | `POST /test/reset`                 | clear everything                                                            |
 
-The container runs pending migrations and then serves. `docker run ... auth-kit-server:0.1.0 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
+The container runs pending migrations and then serves. `docker run ... auth-kit-server:0.1.1 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
 
 ## Configure
 
@@ -124,6 +124,8 @@ Bodies: `contract/hooks.schema.json`. Every call is signed (`X-Auth-Kit-Timestam
 ### Account linking
 
 A social sign-in links to an existing user with the same email only when the provider says the email is verified and the local email is verified too. No provider skips this check. To connect an account with a different email (an Apple relay address, say), use `POST /link-social` while signed in.
+
+`GET /list-accounts` lists linked providers. Email-code users have no account row of their own, so a linked provider is often the only entry. `POST /unlink-account {accountId}` (the `id` from `/list-accounts`, not `providerId`; session under a day old, else 403 `SESSION_NOT_FRESH`) may remove it anyway (`allowUnlinkingAll`): the user can always sign in again with an email code (and passkeys). Since 0.1.1; 0.1.0 answered `400 FAILED_TO_UNLINK_LAST_ACCOUNT`.
 
 ### Other routes
 

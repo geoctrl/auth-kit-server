@@ -274,6 +274,25 @@ describe("Google ID-token sign-in and account linking", () => {
     expect(accounts.some((a) => a.providerId === "google")).toBe(true);
   });
 
+  test("a linked Google account can be unlinked even when it's the only one", async () => {
+    const h = setup();
+    const email = uniqueEmail("unlinkg");
+    const otp = await signInWithEmailCode(h.client, h.backend, email);
+    expect((await googleSignIn(h, { sub: "g-u", email, email_verified: true })).status).toBe(200);
+    const listed = (await (
+      await h.client.get("/api/auth/list-accounts", { bearer: otp.token })
+    ).json()) as { id: string; providerId: string }[];
+    const google = listed.find((a) => a.providerId === "google");
+    const res = await h.client.post(
+      "/api/auth/unlink-account",
+      { accountId: google?.id },
+      { bearer: otp.token },
+    );
+    expect(res.status).toBe(200);
+    const again = await signInWithEmailCode(h.client, h.backend, email);
+    expect(again.user.id).toBe(otp.user.id);
+  });
+
   test("does not link when the provider's email is unverified", async () => {
     const h = setup();
     const email = uniqueEmail("nolink");

@@ -4,7 +4,7 @@
  */
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { createAuth } from "../src/auth.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig, VERSION } from "../src/config.ts";
 import { HookClient } from "../src/hooks.ts";
 
 const OUT = new URL("../contract/openapi.json", import.meta.url);
@@ -23,7 +23,7 @@ const kit = createAuth({
 });
 
 const schema = (await kit.auth.api.generateOpenAPISchema()) as Record<string, unknown>;
-schema.info = { ...(schema.info as object), title: "auth-kit server", version: "0.1.0" };
+schema.info = { ...(schema.info as object), title: "auth-kit server", version: VERSION };
 const text = `${JSON.stringify(schema, null, 2)}\n`;
 
 if (process.argv.includes("--check")) {

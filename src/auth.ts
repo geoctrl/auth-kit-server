@@ -107,6 +107,9 @@ export function createAuth(deps: AuthDeps) {
         trustedProviders: [],
         requireLocalEmailVerified: true,
         allowDifferentEmails: true,
+        // Email-code users have no account row, so a linked provider is often the only one.
+        // They can always sign in with a code again (decisions.md, "Unlinking the last provider").
+        allowUnlinkingAll: true,
       },
     },
     user: {

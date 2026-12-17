@@ -35,6 +35,20 @@ if (!AUTH || !BACKEND) {
     trustedOrigin: "http://localhost:5173",
     nativeRedirect: "authkit-dev://auth/callback",
     androidOrigin: ANDROID,
+    insertAccount: async (userId, providerId, accountId) => {
+      if (!PG) throw new Error("CONTRACT_DATABASE_URL is required");
+      const db = new Client({ connectionString: PG });
+      await db.connect();
+      try {
+        await db.query(
+          `insert into better_auth.account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt")
+           values ($1, $2, $3, $4, now(), now())`,
+          [crypto.randomUUID(), accountId, providerId, userId],
+        );
+      } finally {
+        await db.end();
+      }
+    },
   }));
 
   describe.if(Boolean(PG))("database", () => {

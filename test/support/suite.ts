@@ -8,6 +8,7 @@ import addFormats from "ajv-formats";
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
 import claimsSchema from "../../contract/claims.schema.json";
 import hooksSchema from "../../contract/hooks.schema.json";
+import { VERSION } from "../../src/config.ts";
 import {
   type AuthClient,
   cookiesFrom,
@@ -29,6 +30,8 @@ export interface SuiteTarget {
   trustedOrigin: string;
   nativeRedirect: string;
   androidOrigin: string;
+  /** Adds a provider account row for the user (stands in for a verified social link). */
+  insertAccount: (userId: string, providerId: string, accountId: string) => Promise<void>;
 }
 
 const ajv = new Ajv2020({ strict: false, allErrors: true });
@@ -52,7 +55,7 @@ export function contractSuite(label: string, getTarget: () => SuiteTarget) {
     test("GET /health", async () => {
       const res = await t.client.get("/health");
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ ok: true, version: "0.1.0" });
+      expect(await res.json()).toEqual({ ok: true, version: VERSION });
     });
 
     test("OpenAPI document is served", async () => {
@@ -338,6 +341,36 @@ export function contractSuite(label: string, getTarget: () => SuiteTarget) {
         expect(loc.host).toBe("accounts.google.com");
         expect(loc.searchParams.get("redirect_uri")).toBe(`${t.baseUrl}/api/auth/callback/google`);
         expect(res.headers.getSetCookie().length).toBeGreaterThan(0);
+      });
+    });
+
+    describe("linked sign-ins", () => {
+      test("unlinking the only provider is allowed; email-code sign-in still works", async () => {
+        const email = uniqueEmail("unlink");
+        const s = await signInWithEmailCode(t.client, t.backend, email);
+        await t.insertAccount(s.user.id, "google", `google-${s.user.id}`);
+        const listed = (await (
+          await t.client.get("/api/auth/list-accounts", { bearer: s.token })
+        ).json()) as {
+          id: string;
+          providerId: string;
+        }[];
+        expect(listed.map((a) => a.providerId)).toEqual(["google"]);
+
+        const res = await t.client.post(
+          "/api/auth/unlink-account",
+          { accountId: listed[0]?.id },
+          { bearer: s.token },
+        );
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ status: true });
+        const after = (await (
+          await t.client.get("/api/auth/list-accounts", { bearer: s.token })
+        ).json()) as unknown[];
+        expect(after).toEqual([]);
+
+        const again = await signInWithEmailCode(t.client, t.backend, email);
+        expect(again.user.id).toBe(s.user.id);
       });
     });
 

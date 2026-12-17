@@ -13,4 +13,8 @@ contractSuite("contract suite (in-process, memory DB)", () => ({
   trustedOrigin: "http://app.localhost:5173",
   nativeRedirect: "authkit-test://auth/callback",
   androidOrigin: "android:apk-key-hash:test-hash",
+  insertAccount: async (userId, providerId, accountId) => {
+    const ctx = await h.kit.auth.$context;
+    await ctx.internalAdapter.createAccount({ userId, providerId, accountId });
+  },
 }));
