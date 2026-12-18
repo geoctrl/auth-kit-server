@@ -1,6 +1,6 @@
 # auth-kit server
 
-The auth service for auth-kit apps: Bun + [Better Auth](https://better-auth.com) **1.7.30** (pinned), Postgres, shipped as the Docker image `auth-kit-server:<version>`. One instance per app. It owns the contract every client builds against (`contract/`).
+The auth service for auth-kit apps: Bun + [Better Auth](https://better-auth.com) **1.7.30** (pinned), Postgres, shipped as the Docker image `ghcr.io/geoctrl/auth-kit-server:<version>`. One instance per app. It owns the contract every client builds against: [`docs/contract.md`](docs/contract.md) for client authors, plus the machine-readable files in `contract/`.
 
 What it does: email and password, email-code and magic-link sign-in, Apple and Google (native ID token and redirect), passkeys, bearer sessions for native apps, 15-minute ES256 JWTs for the app backend, account linking, account deletion with Apple token revoke, and signed HTTP hooks to the app backend (`can-sign-up`, `user-created`, `send-email`).
 
@@ -19,7 +19,7 @@ Requires Bun 1.3.10+ and Docker.
 ### Image and local stack
 
 ```sh
-docker build -t auth-kit-server:0.1.4 .
+docker build -t ghcr.io/geoctrl/auth-kit-server:0.1.4 .
 docker compose -p authkit-server up -d --wait
 curl localhost:3100/health    # {"ok":true,"version":"0.1.4"}
 ```
@@ -37,7 +37,7 @@ curl localhost:3100/health    # {"ok":true,"version":"0.1.4"}
 | `GET /test/sign-up-checks`         | `can-sign-up` bodies received                                               |
 | `POST /test/reset`                 | clear everything                                                            |
 
-The container runs pending migrations and then serves. `docker run ... auth-kit-server:0.1.4 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
+The container runs pending migrations and then serves. `docker run ... ghcr.io/geoctrl/auth-kit-server:0.1.4 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
 
 ## Configure
 
@@ -108,7 +108,7 @@ Rate limits are per client IP, so the IP must be one the client can't choose.
 
 ## Use
 
-Base path `/api/auth` (Better Auth). Full shapes: `contract/openapi.json` (also served at `GET /api/auth/open-api/generate-schema`). The contract notes for clients live in `~/.docs/auth-kit/contract.md`.
+Base path `/api/auth` (Better Auth). Full shapes: `contract/openapi.json` (also served at `GET /api/auth/open-api/generate-schema`). The contract notes for clients are in [`docs/contract.md`](docs/contract.md).
 
 ### Sessions
 
@@ -246,8 +246,12 @@ bun run openapi          # regenerate contract/openapi.json after changing plugi
 
 The contract suite (`test/support/suite.ts`) runs twice: in-process and against the image. It covers email-code sign-in through fake-backend, bearer sessions, `/token` verified against `/jwks` and the claims schema, the sign-up gate, `user-created`, `send-email` failure, passkey registration and sign-in with a software authenticator (iOS origin, Android `apk-key-hash` origin, missing `Origin` refused), the one-time-token handoff, account deletion, CORS and cookie attributes, and the schema the tables live in.
 
-Release: bump `version` in `package.json` and `VERSION` in `src/config.ts`, run `bun run openapi` and `bun run test:contract`, tag `vX.Y.Z`, build `auth-kit-server:X.Y.Z`.
+Release: bump `version` in `package.json` and `VERSION` in `src/config.ts`, run `bun run openapi` and `bun run test:contract`, tag `vX.Y.Z`, build `ghcr.io/geoctrl/auth-kit-server:X.Y.Z`.
 
 ## Passkey spike
 
 `.env.passkey-spike.example` and `templates/well-known/` hold what the real-device spike needs (`rpID=fullplate.app`). The well-known files are served by the app's domain, not by this service.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

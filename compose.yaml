@@ -19,7 +19,7 @@ services:
       retries: 30
 
   fake-backend:
-    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.4}
+    image: ${AUTH_KIT_IMAGE:-ghcr.io/geoctrl/auth-kit-server:0.1.4}
     build: .
     entrypoint: ["bun", "fake-backend/server.ts"]
     command: []
@@ -35,7 +35,7 @@ services:
       retries: 30
 
   auth:
-    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.4}
+    image: ${AUTH_KIT_IMAGE:-ghcr.io/geoctrl/auth-kit-server:0.1.4}
     build: .
     depends_on:
       postgres:
@@ -82,7 +82,7 @@ services:
   # limits, to test rate limiting and startup warnings. Not part of the normal dev stack.
   auth-strict:
     profiles: ["strict"]
-    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.4}
+    image: ${AUTH_KIT_IMAGE:-ghcr.io/geoctrl/auth-kit-server:0.1.4}
     depends_on:
       auth:
         condition: service_started

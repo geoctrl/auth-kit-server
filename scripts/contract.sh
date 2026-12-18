@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Builds auth-kit-server:<version>, brings up the compose stack, runs the
+# Builds ghcr.io/geoctrl/auth-kit-server:<version>, brings up the compose stack, runs the
 # contract tests against it, and tears it down (KEEP_STACK=1 to leave it up).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VERSION=$(bun -e 'console.log(require("./package.json").version)')
-export AUTH_KIT_IMAGE="auth-kit-server:${VERSION}"
+export AUTH_KIT_IMAGE="ghcr.io/geoctrl/auth-kit-server:${VERSION}"
 export AUTH_PORT="${AUTH_PORT:-3100}" BACKEND_PORT="${BACKEND_PORT:-3200}" PG_PORT="${PG_PORT:-5434}"
 export AUTH_STRICT_PORT="${AUTH_STRICT_PORT:-3101}"
 PROJECT="${COMPOSE_PROJECT:-authkit-server-contract}"

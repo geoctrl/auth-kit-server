@@ -1,7 +1,15 @@
 {
-  "name": "@auth-kit/server",
+  "name": "auth-kit-server",
   "version": "0.1.4",
   "private": true,
+  "description": "The auth-kit auth service: Bun + Better Auth, shipped as a Docker image",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/geoctrl/auth-kit-server.git"
+  },
+  "homepage": "https://github.com/geoctrl/auth-kit-server#readme",
+  "bugs": "https://github.com/geoctrl/auth-kit-server/issues",
   "type": "module",
   "dependencies": {
     "@better-auth/passkey": "1.7.30",

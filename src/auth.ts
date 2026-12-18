@@ -162,8 +162,8 @@ export function createAuth(deps: AuthDeps) {
         requireLocalEmailVerified: true,
         allowDifferentEmails: true,
         // Email-code users have no account row, so a linked provider is often the only one.
-        // They can always sign in by email again (decisions.md, "Unlinking the last provider"),
-        // unless the app turned both email methods off.
+        // They can always sign in by email again, so losing the last provider never locks them out,
+        // unless the app turned every email method off.
         allowUnlinkingAll:
           config.methods.emailOtp || config.methods.magicLink || config.methods.emailPassword,
       },
