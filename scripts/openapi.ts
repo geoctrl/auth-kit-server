@@ -16,6 +16,7 @@ const config = loadConfig({
   EMAIL_TRANSPORT: "console",
   GOOGLE_CLIENT_IDS: "google-web",
   // Every method on, so the contract documents every endpoint.
+  EMAIL_PASSWORD_ENABLED: "true",
   EMAIL_OTP_ENABLED: "true",
   MAGIC_LINK_ENABLED: "true",
   PASSKEYS_ENABLED: "true",

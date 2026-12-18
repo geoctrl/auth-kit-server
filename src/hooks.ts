@@ -3,6 +3,7 @@ import { createHmac, randomUUID } from "node:crypto";
 export const EMAIL_TYPES = [
   "sign-in-code",
   "magic-link",
+  "reset-password",
   "verify-email",
   "change-email",
   "delete-account",
@@ -13,6 +14,7 @@ export type EmailType = (typeof EMAIL_TYPES)[number];
 export type EmailData = {
   "sign-in-code": { code: string; expiresInMinutes: number };
   "magic-link": { url: string; expiresInMinutes: number };
+  "reset-password": { url: string; expiresInMinutes: number };
   "verify-email": { url: string };
   "change-email": { url: string; newEmail: string };
   "delete-account": { url: string };

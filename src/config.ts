@@ -18,7 +18,14 @@ export interface GoogleConfig {
 }
 
 /** Sign-in methods, in the order `GET /api/auth-kit/config` lists them. */
-export const METHODS = ["email-otp", "magic-link", "passkey", "google", "apple"] as const;
+export const METHODS = [
+  "email-password",
+  "email-otp",
+  "magic-link",
+  "passkey",
+  "google",
+  "apple",
+] as const;
 export type Method = (typeof METHODS)[number];
 
 export interface Config {
@@ -39,9 +46,13 @@ export interface Config {
   emailTransport: EmailTransport;
   nativeRedirectUrls: string[];
   /** Per-method switches. Google and Apple are on when their keys are set. */
-  methods: { emailOtp: boolean; magicLink: boolean; passkeys: boolean };
-  /** Page the magic link opens; the server appends `?token=`. Unset = Better Auth's verify URL. */
+  methods: { emailPassword: boolean; emailOtp: boolean; magicLink: boolean; passkeys: boolean };
+  /** Password accounts must verify their email before signing in. */
+  emailVerificationRequired: boolean;
+  /** Pages the emailed links open; the server appends `?token=`. Unset = Better Auth's own URL. */
   magicLinkUrl: string | undefined;
+  resetPasswordUrl: string | undefined;
+  verifyEmailUrl: string | undefined;
   rateLimit: {
     enabled: boolean;
     window: number;
@@ -87,6 +98,25 @@ function bool(env: Env, name: string, fallback: boolean): boolean {
   if (raw === "true") return true;
   if (raw === "false") return false;
   throw new ConfigError(`${name} must be true or false`);
+}
+
+/** An app page an emailed link opens; the server appends `?token=`. */
+function pageUrl(env: Env, name: string, production: boolean): string | undefined {
+  const value = env[name]?.trim() || undefined;
+  if (!value) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new ConfigError(`${name} must be an absolute URL`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+    throw new ConfigError(`${name} must be an http(s) URL`);
+  if (production && parsed.protocol !== "https:")
+    throw new ConfigError(`${name} must be https in production`);
+  if (parsed.searchParams.has("token"))
+    throw new ConfigError(`${name} must not have a token parameter`);
+  return value;
 }
 
 function required(env: Env, name: string): string {
@@ -165,21 +195,9 @@ export function loadConfig(env: Env = process.env): Config {
     );
   }
 
-  const magicLinkUrl = env.MAGIC_LINK_URL?.trim() || undefined;
-  if (magicLinkUrl) {
-    let parsed: URL;
-    try {
-      parsed = new URL(magicLinkUrl);
-    } catch {
-      throw new ConfigError("MAGIC_LINK_URL must be an absolute URL");
-    }
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
-      throw new ConfigError("MAGIC_LINK_URL must be an http(s) URL");
-    if (production && parsed.protocol !== "https:")
-      throw new ConfigError("MAGIC_LINK_URL must be https in production");
-    if (parsed.searchParams.has("token"))
-      throw new ConfigError("MAGIC_LINK_URL must not have a token parameter");
-  }
+  const magicLinkUrl = pageUrl(env, "MAGIC_LINK_URL", production);
+  const resetPasswordUrl = pageUrl(env, "RESET_PASSWORD_URL", production);
+  const verifyEmailUrl = pageUrl(env, "VERIFY_EMAIL_URL", production);
 
   const rpId = env.PASSKEY_RP_ID || new URL(baseUrl).hostname;
   const passkeyOrigins = list(env.PASSKEY_ORIGINS);
@@ -210,11 +228,15 @@ export function loadConfig(env: Env = process.env): Config {
     emailTransport,
     nativeRedirectUrls,
     methods: {
+      emailPassword: bool(env, "EMAIL_PASSWORD_ENABLED", false),
       emailOtp: bool(env, "EMAIL_OTP_ENABLED", false),
       magicLink: bool(env, "MAGIC_LINK_ENABLED", false),
       passkeys: bool(env, "PASSKEYS_ENABLED", false),
     },
+    emailVerificationRequired: bool(env, "EMAIL_VERIFICATION_REQUIRED", true),
     magicLinkUrl,
+    resetPasswordUrl,
+    verifyEmailUrl,
     rateLimit: {
       enabled: env.RATE_LIMIT_ENABLED !== "false",
       window: int(env, "RATE_LIMIT_WINDOW", 60),
@@ -231,8 +253,8 @@ export function loadConfig(env: Env = process.env): Config {
   };
   if (enabledMethods(config).length === 0) {
     warnings.push(
-      "No sign-in method is enabled. Set EMAIL_OTP_ENABLED, MAGIC_LINK_ENABLED or " +
-        "PASSKEYS_ENABLED to true, or configure Google or Apple.",
+      "No sign-in method is enabled. Set EMAIL_PASSWORD_ENABLED, EMAIL_OTP_ENABLED, " +
+        "MAGIC_LINK_ENABLED or PASSKEYS_ENABLED to true, or configure Google or Apple.",
     );
   }
   return config;
@@ -241,6 +263,7 @@ export function loadConfig(env: Env = process.env): Config {
 /** Enabled sign-in methods, in `METHODS` order. */
 export function enabledMethods(config: Config): Method[] {
   const on: Record<Method, boolean> = {
+    "email-password": config.methods.emailPassword,
     "email-otp": config.methods.emailOtp,
     "magic-link": config.methods.magicLink,
     passkey: config.methods.passkeys,

@@ -167,8 +167,249 @@ export function contractSuite(label: string, getTarget: () => SuiteTarget) {
       expect(res.status).toBe(200);
       expect(res.headers.get("cache-control")).toBe("public, max-age=300");
       expect(await res.json()).toEqual({
-        methods: ["email-otp", "magic-link", "passkey", "google"],
+        methods: ["email-password", "email-otp", "magic-link", "passkey", "google"],
         version: VERSION,
+      });
+    });
+
+    describe("email and password (no RESET_PASSWORD_URL / VERIFY_EMAIL_URL)", () => {
+      const PASSWORD = "correct horse battery";
+      const latest = async (email: string, type: string) =>
+        waitFor(async () => (await t.backend.emails(email)).find((m) => m.type === type));
+      const path = (url: string) => {
+        const u = new URL(url);
+        return `${u.pathname}${u.search}`;
+      };
+      const signUp = (email: string, extra: Record<string, unknown> = {}) =>
+        t.client.post("/api/auth/sign-up/email", {
+          email,
+          password: PASSWORD,
+          name: "Pat",
+          callbackURL: `${t.trustedOrigin}/verified`,
+          ...extra,
+        });
+      const signIn = (email: string, password = PASSWORD) =>
+        t.client.post("/api/auth/sign-in/email", { email, password });
+      /** Sign up, verify over fetch, sign in. */
+      const signedUp = async (email: string) => {
+        expect((await signUp(email)).status).toBe(200);
+        const mail = await latest(email, "verify-email");
+        const token = new URL(String(mail.data.url)).searchParams.get("token");
+        expect((await t.client.get(`/api/auth/verify-email?token=${token}`)).status).toBe(200);
+        const res = await signIn(email);
+        expect(res.status).toBe(200);
+        return String(res.headers.get("set-auth-token"));
+      };
+
+      test("sign-up: no session yet, a verify-email email, the gate asked once", async () => {
+        const email = uniqueEmail("pw");
+        const res = await signUp(email);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("set-auth-token")).toBeNull();
+        const body = (await res.json()) as { token: null; user: { email: string } };
+        expect(body.token).toBeNull();
+        expect(body.user.email).toBe(email);
+        const mail = await latest(email, "verify-email");
+        expect(hookDef("sendEmailRequest")({ type: mail.type, to: mail.to, data: mail.data })).toBe(
+          true,
+        );
+        const u = new URL(String(mail.data.url));
+        expect(`${u.origin}${u.pathname}`).toBe(`${t.baseUrl}/api/auth/verify-email`);
+        expect(u.searchParams.get("callbackURL")).toBe(`${t.trustedOrigin}/verified`);
+        const mine = (await t.backend.signUpChecks()).filter((c) => c.email === email);
+        expect(mine).toEqual([{ email, provider: "email-password" }]);
+        expect(hookDef("canSignUpRequest")(mine[0])).toBe(true);
+      });
+
+      test("sign-in is refused until the email is verified", async () => {
+        const email = uniqueEmail("pwunv");
+        await signUp(email);
+        const res = await signIn(email);
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ code: "EMAIL_NOT_VERIFIED" });
+        expect(res.headers.get("set-auth-token")).toBeNull();
+        // Resend on request.
+        await t.backend.reset();
+        const resend = await t.client.post("/api/auth/send-verification-email", { email });
+        expect(resend.status).toBe(200);
+        await latest(email, "verify-email");
+      });
+
+      test("web: opening the verify link redirects to callbackURL; then sign-in works", async () => {
+        const email = uniqueEmail("pwweb");
+        await signUp(email);
+        const mail = await latest(email, "verify-email");
+        const res = await t.client.get(path(String(mail.data.url)));
+        expect(res.status).toBe(302);
+        expect(res.headers.get("location")).toBe(`${t.trustedOrigin}/verified`);
+        // Verifying doesn't sign in.
+        expect(cookiesFrom(res, (n) => n.endsWith("session_token"))).toBe("");
+        const ok = await signIn(email);
+        expect(ok.status).toBe(200);
+        expect(ok.headers.get("set-auth-token")).toBeTruthy();
+        expect(cookiesFrom(ok, (n) => n.endsWith("session_token"))).not.toBe("");
+        const session = await t.client.get("/api/auth/get-session", {
+          bearer: String(ok.headers.get("set-auth-token")),
+        });
+        expect(((await session.json()) as { user: { emailVerified: boolean } }).user).toMatchObject(
+          { emailVerified: true },
+        );
+      });
+
+      test("fetch: verify-email answers JSON; a bad token is 401 JSON", async () => {
+        await signedUp(uniqueEmail("pwfetch"));
+        const bad = await t.client.get("/api/auth/verify-email?token=nope");
+        expect(bad.status).toBe(401);
+        expect(await bad.json()).toMatchObject({ code: "INVALID_TOKEN" });
+      });
+
+      test("wrong password: 401; password length 8 to 128", async () => {
+        const email = uniqueEmail("pwlen");
+        await signedUp(email);
+        const wrong = await signIn(email, "not the password");
+        expect(wrong.status).toBe(401);
+        expect(await wrong.json()).toMatchObject({ code: "INVALID_EMAIL_OR_PASSWORD" });
+        const short = await signUp(uniqueEmail("pwshort"), { password: "1234567" });
+        expect(short.status).toBe(400);
+        expect(await short.json()).toMatchObject({ code: "PASSWORD_TOO_SHORT" });
+        const long = await signUp(uniqueEmail("pwlong"), { password: "x".repeat(129) });
+        expect(long.status).toBe(400);
+        expect(await long.json()).toMatchObject({ code: "PASSWORD_TOO_LONG" });
+        expect((await signUp(uniqueEmail("pw8"), { password: "12345678" })).status).toBe(200);
+        expect((await signUp(uniqueEmail("pw128"), { password: "x".repeat(128) })).status).toBe(
+          200,
+        );
+      });
+
+      test("sign-up with a taken email looks the same, sends nothing, skips the gate", async () => {
+        const email = uniqueEmail("pwdup");
+        await signedUp(email);
+        await t.backend.reset();
+        const res = await signUp(email, { password: "another password" });
+        expect(res.status).toBe(200);
+        expect(((await res.json()) as { token: null }).token).toBeNull();
+        await new Promise((r) => setTimeout(r, 100));
+        expect(await t.backend.emails(email)).toEqual([]);
+        expect(await t.backend.signUpChecks()).toEqual([]);
+        expect((await signIn(email, "another password")).status).toBe(401);
+      });
+
+      test("gate deny: 403 SIGN_UP_NOT_ALLOWED with the backend's message; nothing created", async () => {
+        await t.backend.deny(true, "We're invite-only for now.");
+        const email = uniqueEmail("pwdeny");
+        const res = await signUp(email);
+        expect(res.status).toBe(403);
+        expect(await res.json()).toEqual({
+          code: "SIGN_UP_NOT_ALLOWED",
+          message: "We're invite-only for now.",
+        });
+        expect(await t.backend.emails(email)).toEqual([]);
+        await t.backend.deny(false);
+        expect((await signIn(email)).status).toBe(401);
+      });
+
+      test("reset: redirectTo required and allow-listed here; unknown emails look the same", async () => {
+        const missing = await t.client.post("/api/auth/request-password-reset", {
+          email: uniqueEmail("pwr"),
+        });
+        expect(missing.status).toBe(400);
+        expect(await missing.json()).toMatchObject({ code: "REDIRECT_TO_REQUIRED" });
+        const evil = await t.client.post("/api/auth/request-password-reset", {
+          email: uniqueEmail("pwr"),
+          redirectTo: "https://evil.example/reset",
+        });
+        expect(evil.status).toBe(403);
+        const email = uniqueEmail("pwnobody");
+        const res = await t.client.post("/api/auth/request-password-reset", {
+          email,
+          redirectTo: `${t.trustedOrigin}/reset`,
+        });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ status: true });
+        await new Promise((r) => setTimeout(r, 100));
+        expect(await t.backend.emails(email)).toEqual([]);
+      });
+
+      test("reset: link -> redirectTo?token=, new password, other sessions revoked, single use", async () => {
+        const email = uniqueEmail("pwreset");
+        const before = await signedUp(email);
+        const res = await t.client.post("/api/auth/request-password-reset", {
+          email,
+          redirectTo: `${t.trustedOrigin}/reset`,
+        });
+        expect(res.status).toBe(200);
+        const mail = await latest(email, "reset-password");
+        expect(hookDef("sendEmailRequest")({ type: mail.type, to: mail.to, data: mail.data })).toBe(
+          true,
+        );
+        expect(mail.data.expiresInMinutes).toBe(30);
+        const link = new URL(String(mail.data.url));
+        expect(link.pathname).toStartWith("/api/auth/reset-password/");
+
+        const open = await t.client.get(path(link.toString()));
+        expect(open.status).toBe(302);
+        const landing = new URL(String(open.headers.get("location")));
+        expect(`${landing.origin}${landing.pathname}`).toBe(`${t.trustedOrigin}/reset`);
+        const token = String(landing.searchParams.get("token"));
+
+        const reset = await t.client.post("/api/auth/reset-password", {
+          token,
+          newPassword: "a brand new password",
+        });
+        expect(reset.status).toBe(200);
+        const old = await t.client.get("/api/auth/get-session", { bearer: before });
+        expect(await old.json()).toBeNull();
+        expect((await signIn(email)).status).toBe(401);
+        expect((await signIn(email, "a brand new password")).status).toBe(200);
+
+        const again = await t.client.post("/api/auth/reset-password", {
+          token,
+          newPassword: "yet another password",
+        });
+        expect(again.status).toBe(400);
+        expect(await again.json()).toMatchObject({ code: "INVALID_TOKEN" });
+      });
+
+      test("change password: needs the current one; can revoke other sessions", async () => {
+        const email = uniqueEmail("pwchange");
+        const first = await signedUp(email);
+        const second = String((await signIn(email)).headers.get("set-auth-token"));
+        const wrong = await t.client.post(
+          "/api/auth/change-password",
+          { currentPassword: "nope nope nope", newPassword: "changed password" },
+          { bearer: second },
+        );
+        expect(wrong.status).toBe(400);
+        expect(await wrong.json()).toMatchObject({ code: "INVALID_PASSWORD" });
+        const unauth = await t.client.post("/api/auth/change-password", {
+          currentPassword: PASSWORD,
+          newPassword: "changed password",
+        });
+        expect(unauth.status).toBe(401);
+
+        const res = await t.client.post(
+          "/api/auth/change-password",
+          { currentPassword: PASSWORD, newPassword: "changed password", revokeOtherSessions: true },
+          { bearer: second },
+        );
+        expect(res.status).toBe(200);
+        const fresh = res.headers.get("set-auth-token");
+        expect(fresh).toBeTruthy();
+        expect(
+          await (await t.client.get("/api/auth/get-session", { bearer: first })).json(),
+        ).toBeNull();
+        expect((await signIn(email, "changed password")).status).toBe(200);
+      });
+
+      test("send-email failure on reset: 502 EMAIL_SEND_FAILED", async () => {
+        const email = uniqueEmail("pwfail");
+        await signedUp(email);
+        await t.backend.failEmail(true);
+        const res = await t.client.post("/api/auth/request-password-reset", {
+          email,
+          redirectTo: `${t.trustedOrigin}/reset`,
+        });
+        expect(res.status).toBe(502);
       });
     });
 

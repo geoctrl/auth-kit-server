@@ -82,7 +82,7 @@ if (!STRICT || !BACKEND) {
     test("only the switched-on methods exist: passkeys are off here", async () => {
       const cfg = await client.get("/api/auth-kit/config");
       expect(await cfg.json()).toEqual({
-        methods: ["email-otp", "magic-link", "google"],
+        methods: ["email-password", "email-otp", "magic-link", "google"],
         version: VERSION,
       });
       const passkey = await client.get("/api/auth/passkey/generate-authenticate-options", {
@@ -116,6 +116,50 @@ if (!STRICT || !BACKEND) {
       expect(await again.json()).toMatchObject({ code: "INVALID_TOKEN" });
     });
 
+    test("password with app pages: verify and reset links open VERIFY_EMAIL_URL / RESET_PASSWORD_URL", async () => {
+      const headers = { "x-forwarded-for": realIp() };
+      const email = uniqueEmail("pwpage");
+      const up = await client.post(
+        "/api/auth/sign-up/email",
+        { email, password: "correct horse battery", name: "Pat" },
+        { headers },
+      );
+      expect(up.status).toBe(200);
+      const mailOf = async (type: string) => {
+        for (let i = 0; i < 30; i++) {
+          const m = (await backend.emails(email)).find((e) => e.type === type);
+          if (m) return new URL(String(m.data.url));
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        throw new Error(`no ${type} email`);
+      };
+      const verify = await mailOf("verify-email");
+      expect(`${verify.origin}${verify.pathname}`).toBe("https://localhost/auth/verify-email");
+      const verified = await client.get(
+        `/api/auth/verify-email?token=${verify.searchParams.get("token")}`,
+        { headers },
+      );
+      expect(verified.status).toBe(200);
+
+      const req = await client.post("/api/auth/request-password-reset", { email }, { headers });
+      expect(req.status).toBe(200);
+      const reset = await mailOf("reset-password");
+      expect(`${reset.origin}${reset.pathname}`).toBe("https://localhost/auth/reset-password");
+      const done = await client.post(
+        "/api/auth/reset-password",
+        { token: reset.searchParams.get("token"), newPassword: "a brand new password" },
+        { headers },
+      );
+      expect(done.status).toBe(200);
+      const signIn = await client.post(
+        "/api/auth/sign-in/email",
+        { email, password: "a brand new password" },
+        { headers },
+      );
+      expect(signIn.status).toBe(200);
+      expect(signIn.headers.get("set-auth-token")).toBeTruthy();
+    });
+
     test("magic-link sends share the email-code budget per client IP", async () => {
       const headers = { "x-forwarded-for": `${spoof()}, ${realIp()}` };
       const send = () =>
@@ -142,7 +186,7 @@ if (!STRICT || !BACKEND) {
         );
         expect(out).not.toContain("https://localhost/native/callback)");
         expect(out).toContain(
-          '"msg":"sign-in methods","enabled":["email-otp","magic-link","google"]',
+          '"msg":"sign-in methods","enabled":["email-password","email-otp","magic-link","google"]',
         );
       },
     );

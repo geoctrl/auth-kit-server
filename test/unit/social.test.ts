@@ -258,6 +258,23 @@ describe("Google ID-token sign-in and account linking", () => {
     expect(await h.backend.signUpChecks()).toEqual([{ email, provider: "google" }]);
   });
 
+  test("an unverified password account is not linked by a Google sign-in", async () => {
+    const h = setup();
+    const email = uniqueEmail("pwlink");
+    const up = await h.client.post("/api/auth/sign-up/email", {
+      email,
+      password: "attacker password",
+      name: "Mallory",
+    });
+    expect(up.status).toBe(200);
+    const res = await googleSignIn(h, { sub: "g-pw", email, email_verified: true });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toMatchObject({ code: "OAUTH_LINK_ERROR" });
+    const ctx = await h.kit.auth.$context;
+    const user = await ctx.internalAdapter.findUserByEmail(email, { includeAccounts: true });
+    expect(user?.accounts.map((a) => a.providerId)).toEqual(["credential"]);
+  });
+
   test("links to an existing user when Google says the email is verified", async () => {
     const h = setup();
     const email = uniqueEmail("link");

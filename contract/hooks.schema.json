@@ -11,7 +11,10 @@
       "required": ["email", "provider"],
       "properties": {
         "email": { "type": "string" },
-        "provider": { "type": "string", "description": "email-otp, magic-link, apple, google, ..." }
+        "provider": {
+          "type": "string",
+          "description": "email-password, email-otp, magic-link, apple, google, ..."
+        }
       }
     },
     "canSignUpResponse": {
@@ -46,6 +49,7 @@
       "oneOf": [
         { "$ref": "#/$defs/email/sign-in-code" },
         { "$ref": "#/$defs/email/magic-link" },
+        { "$ref": "#/$defs/email/reset-password" },
         { "$ref": "#/$defs/email/verify-email" },
         { "$ref": "#/$defs/email/change-email" },
         { "$ref": "#/$defs/email/delete-account" },
@@ -78,6 +82,25 @@
         "required": ["type", "to", "data"],
         "properties": {
           "type": { "const": "magic-link" },
+          "to": { "type": "string" },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "expiresInMinutes"],
+            "properties": {
+              "url": { "type": "string", "format": "uri" },
+              "expiresInMinutes": { "type": "integer" }
+            }
+          }
+        }
+      },
+      "reset-password": {
+        "description": "Since 0.1.4. data.url lets the user set a new password: single use, valid for expiresInMinutes. It is RESET_PASSWORD_URL?token=<token> when that is set, else the auth service's /api/auth/reset-password/<token> URL. Sent only for emails that have a user.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "to", "data"],
+        "properties": {
+          "type": { "const": "reset-password" },
           "to": { "type": "string" },
           "data": {
             "type": "object",

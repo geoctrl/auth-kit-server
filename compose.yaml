@@ -60,6 +60,7 @@ services:
       AUTH_HOOKS_SECRET: dev-hooks-secret-change-me
       EMAIL_TRANSPORT: hook
       # Every method is off unless turned on; the dev stack turns them all on.
+      EMAIL_PASSWORD_ENABLED: ${EMAIL_PASSWORD_ENABLED:-true}
       EMAIL_OTP_ENABLED: ${EMAIL_OTP_ENABLED:-true}
       MAGIC_LINK_ENABLED: ${MAGIC_LINK_ENABLED:-true}
       PASSKEYS_ENABLED: ${PASSKEYS_ENABLED:-true}
@@ -95,10 +96,13 @@ services:
       GOOGLE_CLIENT_IDS: contract-google-web
       GOOGLE_CLIENT_SECRET: contract-google-secret
       CLIENT_IP_HEADER: x-forwarded-for
-      # The app-page magic link mode; passkeys stay off (endpoints 404).
+      # App-page links for magic link, reset and verification; passkeys stay off (endpoints 404).
+      EMAIL_PASSWORD_ENABLED: "true"
       EMAIL_OTP_ENABLED: "true"
       MAGIC_LINK_ENABLED: "true"
       MAGIC_LINK_URL: https://localhost/auth/magic-link
+      RESET_PASSWORD_URL: https://localhost/auth/reset-password
+      VERIFY_EMAIL_URL: https://localhost/auth/verify-email
       RATE_LIMIT_EMAIL_MAX: "2"
       RATE_LIMIT_NATIVE_MAX: "2"
     ports:

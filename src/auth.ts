@@ -19,11 +19,16 @@ export const SIGN_UP_NOT_ALLOWED = "SIGN_UP_NOT_ALLOWED";
 export const EMAIL_SEND_FAILED = "EMAIL_SEND_FAILED";
 export const OTP_EXPIRES_IN_S = 600;
 export const MAGIC_LINK_EXPIRES_IN_S = 600;
+export const RESET_PASSWORD_EXPIRES_IN_S = 1800;
+export const PASSWORD_MIN = 8;
+export const PASSWORD_MAX = 128;
 export const CLIENT_IP_HEADER = "x-auth-kit-client-ip";
 
 /** Per-request state the fetch handler reads after Better Auth answers. */
 export interface RequestState {
   emailFailed?: boolean;
+  /** Email the sign-up gate already allowed in this request (password sign-up asks up front). */
+  gateAllowed?: string;
 }
 export const requestState = new AsyncLocalStorage<RequestState>();
 
@@ -159,13 +164,15 @@ export function createAuth(deps: AuthDeps) {
         // Email-code users have no account row, so a linked provider is often the only one.
         // They can always sign in by email again (decisions.md, "Unlinking the last provider"),
         // unless the app turned both email methods off.
-        allowUnlinkingAll: config.methods.emailOtp || config.methods.magicLink,
+        allowUnlinkingAll:
+          config.methods.emailOtp || config.methods.magicLink || config.methods.emailPassword,
       },
     },
     user: {
       validateUserInfo: async ({ user, source }) => {
         if (source.action !== "create-user") return;
         const email = typeof user.email === "string" ? user.email : "";
+        if (email && requestState.getStore()?.gateAllowed === email.toLowerCase()) return;
         const result = await hooks.canSignUp({ email, provider: providerName(source) });
         if (!result.allow) return { error: SIGN_UP_NOT_ALLOWED, errorDescription: result.message };
       },
@@ -205,9 +212,37 @@ export function createAuth(deps: AuthDeps) {
         },
       },
     },
+    emailAndPassword: {
+      enabled: config.methods.emailPassword,
+      minPasswordLength: PASSWORD_MIN,
+      maxPasswordLength: PASSWORD_MAX,
+      requireEmailVerification: config.emailVerificationRequired,
+      // Required verification means sign-up returns no session (Better Auth then also answers
+      // sign-ups for existing emails with the same generic body). Otherwise it signs in.
+      autoSignIn: !config.emailVerificationRequired,
+      revokeSessionsOnPasswordReset: true,
+      resetPasswordTokenExpiresIn: RESET_PASSWORD_EXPIRES_IN_S,
+      sendResetPassword: async ({ user, url, token }) => {
+        const link = config.resetPasswordUrl
+          ? withParam(config.resetPasswordUrl, "token", token)
+          : url;
+        await sendEmail("reset-password", user.email, {
+          url: link,
+          expiresInMinutes: RESET_PASSWORD_EXPIRES_IN_S / 60,
+        });
+      },
+    },
     emailVerification: {
-      sendVerificationEmail: async ({ user, url }) =>
-        sendEmail("verify-email", user.email, { url }),
+      sendOnSignUp: config.methods.emailPassword,
+      // Clients resend with POST /send-verification-email; sign-in attempts don't send mail.
+      sendOnSignIn: false,
+      // The link only verifies; the user then signs in. (Verification tokens are reusable JWTs
+      // until they expire, so they must not mint sessions.)
+      autoSignInAfterVerification: false,
+      sendVerificationEmail: async ({ user, url, token }) => {
+        const link = config.verifyEmailUrl ? withParam(config.verifyEmailUrl, "token", token) : url;
+        await sendEmail("verify-email", user.email, { url: link });
+      },
     },
     databaseHooks: {
       account: {
@@ -247,6 +282,31 @@ export function createAuth(deps: AuthDeps) {
           max: config.rateLimit.emailMax * 3,
         },
         // Same budget as the email code: one email per send, three tries per email.
+        "/sign-up/email": { window: config.rateLimit.emailWindow, max: config.rateLimit.emailMax },
+        "/sign-in/email": {
+          window: config.rateLimit.emailWindow,
+          max: config.rateLimit.emailMax * 3,
+        },
+        "/request-password-reset": {
+          window: config.rateLimit.emailWindow,
+          max: config.rateLimit.emailMax,
+        },
+        "/reset-password": {
+          window: config.rateLimit.emailWindow,
+          max: config.rateLimit.emailMax * 3,
+        },
+        "/reset-password/*": {
+          window: config.rateLimit.emailWindow,
+          max: config.rateLimit.emailMax * 3,
+        },
+        "/send-verification-email": {
+          window: config.rateLimit.emailWindow,
+          max: config.rateLimit.emailMax,
+        },
+        "/verify-email": {
+          window: config.rateLimit.emailWindow,
+          max: config.rateLimit.emailMax * 3,
+        },
         "/sign-in/magic-link": {
           window: config.rateLimit.emailWindow,
           max: config.rateLimit.emailMax,
@@ -291,6 +351,40 @@ export function createAuth(deps: AuthDeps) {
         id: "auth-kit",
         hooks: {
           before: [
+            {
+              // With verification required, Better Auth turns any 403 from user creation into
+              // its generic "check your email" answer, which would hide a gate refusal. So a
+              // password sign-up for a new email asks the gate here first.
+              matcher: (ctx) => ctx.path === "/sign-up/email",
+              handler: createAuthMiddleware(async (ctx) => {
+                const email = typeof ctx.body?.email === "string" ? ctx.body.email : "";
+                if (!email) return;
+                const existing = await ctx.context.internalAdapter.findUserByEmail(email);
+                if (existing) return;
+                const result = await hooks.canSignUp({ email, provider: "email-password" });
+                if (!result.allow) {
+                  throw new APIError("FORBIDDEN", {
+                    code: SIGN_UP_NOT_ALLOWED,
+                    message: result.message,
+                  });
+                }
+                const state = requestState.getStore();
+                if (state) state.gateAllowed = email.toLowerCase();
+              }),
+            },
+            {
+              // Without RESET_PASSWORD_URL the email opens Better Auth's callback, which needs
+              // somewhere to send the token.
+              matcher: (ctx) => ctx.path === "/request-password-reset" && !config.resetPasswordUrl,
+              handler: createAuthMiddleware(async (ctx) => {
+                if (!ctx.body?.redirectTo) {
+                  throw new APIError("BAD_REQUEST", {
+                    code: "REDIRECT_TO_REQUIRED",
+                    message: "redirectTo is required when RESET_PASSWORD_URL is not set.",
+                  });
+                }
+              }),
+            },
             {
               // Without MAGIC_LINK_URL the email opens Better Auth's verify URL, which then
               // redirects; with no callbackURL that would land on the auth service's root.

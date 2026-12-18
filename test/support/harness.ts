@@ -42,6 +42,7 @@ export function createHarness(opts: HarnessOptions = {}) {
     PASSKEY_ORIGINS: "http://localhost:3100,https://localhost,android:apk-key-hash:test-hash",
     NATIVE_REDIRECT_URLS: "authkit-test://auth/callback",
     RATE_LIMIT_ENABLED: "false",
+    EMAIL_PASSWORD_ENABLED: "true",
     EMAIL_OTP_ENABLED: "true",
     MAGIC_LINK_ENABLED: "true",
     PASSKEYS_ENABLED: "true",

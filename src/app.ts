@@ -5,6 +5,7 @@ import {
   type AuthKit,
   CLIENT_IP_HEADER,
   EMAIL_SEND_FAILED,
+  type RequestState,
   requestState,
   SIGN_UP_NOT_ALLOWED,
 } from "./auth.ts";
@@ -112,6 +113,10 @@ export class WindowLimiter {
   }
 }
 
+/** Better Auth's built-in password routes; 404 when EMAIL_PASSWORD_ENABLED is off. */
+const PASSWORD_PATHS =
+  /^\/api\/auth\/(sign-up\/email|sign-in\/email|request-password-reset|reset-password(\/.*)?|change-password|set-password|verify-password)$/;
+
 export function createApp(kit: AuthKit, config: Config, logger: Logger = consoleLogger) {
   const { auth } = kit;
   const corsOrigins = new Set(config.trustedOrigins.map((o) => new URL(o).origin));
@@ -155,8 +160,17 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
   }
 
   async function authHandler(req: Request, url: URL): Promise<Response> {
-    const state: { emailFailed?: boolean } = {};
+    if (!config.methods.emailPassword && PASSWORD_PATHS.test(url.pathname)) {
+      return errorJson(404, "NOT_FOUND", "Not found");
+    }
+    const state: RequestState = {};
     const res = await requestState.run(state, () => auth.handler(req));
+    if (state.emailFailed && url.pathname === "/api/auth/sign-up/email" && res.ok) {
+      // The user exists by now, and a retry would get the generic answer without an email.
+      // Keep the 200; the client offers "resend" (POST /send-verification-email).
+      logger.error("sign-up verification email failed", { path: url.pathname });
+      return res;
+    }
     if (state.emailFailed) {
       return errorJson(502, EMAIL_SEND_FAILED, "Couldn't send the email. Try again in a moment.");
     }
