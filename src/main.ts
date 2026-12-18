@@ -1,6 +1,6 @@
 import { createApp } from "./app.ts";
 import { createAuth } from "./auth.ts";
-import { loadConfig } from "./config.ts";
+import { enabledMethods, loadConfig } from "./config.ts";
 import { createPool } from "./db.ts";
 import { consoleLogger, HookClient } from "./hooks.ts";
 import { migrate } from "./migrate.ts";
@@ -15,6 +15,7 @@ export function bootstrap(env = process.env) {
 
 const command = process.argv[2] ?? "serve";
 const { config, pool, kit } = bootstrap();
+consoleLogger.info("sign-in methods", { enabled: enabledMethods(config) });
 for (const warning of config.warnings) consoleLogger.warn(warning);
 
 if (command === "migrate") {

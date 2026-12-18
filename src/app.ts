@@ -1,13 +1,18 @@
 import { isIP } from "node:net";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import { decodeJwt } from "jose";
-import { type AuthKit, CLIENT_IP_HEADER, EMAIL_SEND_FAILED, requestState } from "./auth.ts";
-import { type Config, VERSION } from "./config.ts";
+import {
+  type AuthKit,
+  CLIENT_IP_HEADER,
+  EMAIL_SEND_FAILED,
+  requestState,
+  SIGN_UP_NOT_ALLOWED,
+} from "./auth.ts";
+import { type Config, enabledMethods, VERSION } from "./config.ts";
 import { consoleLogger, type Logger } from "./hooks.ts";
 import { isAllowedRedirect, withParam } from "./native.ts";
 import {
   decryptJson,
-  encryptJson,
   ids,
   isValidChallenge,
   isValidVerifier,
@@ -149,14 +154,40 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
     });
   }
 
-  async function authHandler(req: Request): Promise<Response> {
+  async function authHandler(req: Request, url: URL): Promise<Response> {
     const state: { emailFailed?: boolean } = {};
     const res = await requestState.run(state, () => auth.handler(req));
     if (state.emailFailed) {
       return errorJson(502, EMAIL_SEND_FAILED, "Couldn't send the email. Try again in a moment.");
     }
+    if (url.pathname === "/api/auth/magic-link/verify" && !url.searchParams.has("callbackURL")) {
+      return magicLinkVerifyJson(res);
+    }
     return res;
   }
+
+  /**
+   * Called over fetch (no callbackURL), Better Auth's verify answers JSON on success but
+   * redirects to the service root with `?error=` on failure. Give fetch callers JSON instead.
+   */
+  function magicLinkVerifyJson(res: Response): Response {
+    const location = res.headers.get("location");
+    if (res.status < 300 || res.status >= 400 || !location) return res;
+    const target = new URL(location, config.baseUrl);
+    const error = target.searchParams.get("error");
+    if (!error) return res;
+    const code = error.toUpperCase();
+    if (code === SIGN_UP_NOT_ALLOWED) {
+      const message = target.searchParams.get("error_description") || "Sign-up is not allowed.";
+      return errorJson(403, code, message);
+    }
+    if (code === "INVALID_TOKEN") {
+      return errorJson(400, code, "This sign-in link is invalid, used or expired.");
+    }
+    return errorJson(400, code, "Couldn't sign in with this link.");
+  }
+
+  const methodsBody = JSON.stringify({ methods: enabledMethods(config), version: VERSION });
 
   const providers = new Set<string>([
     ...(config.apple ? ["apple"] : []),
@@ -466,7 +497,13 @@ export function createApp(kit: AuthKit, config: Config, logger: Logger = console
     const url = new URL(req.url);
     const { pathname } = url;
     if (pathname === "/health" && req.method === "GET") return json({ ok: true, version: VERSION });
-    if (pathname.startsWith("/api/auth/")) return authHandler(req);
+    if (pathname.startsWith("/api/auth/")) return authHandler(req, url);
+    // Public and static, so not rate limited: SSR servers may ask on every page.
+    if (pathname === "/api/auth-kit/config" && req.method === "GET") {
+      return new Response(methodsBody, {
+        headers: { "content-type": "application/json", "cache-control": "public, max-age=300" },
+      });
+    }
     if (pathname.startsWith("/api/auth-kit/")) {
       if (config.rateLimit.enabled) {
         const ip = req.headers.get(CLIENT_IP_HEADER) ?? "unknown";

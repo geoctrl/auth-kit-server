@@ -11,7 +11,7 @@
       "required": ["email", "provider"],
       "properties": {
         "email": { "type": "string" },
-        "provider": { "type": "string", "description": "email-otp, apple, google, ..." }
+        "provider": { "type": "string", "description": "email-otp, magic-link, apple, google, ..." }
       }
     },
     "canSignUpResponse": {
@@ -45,6 +45,7 @@
       "description": "POST /send-email. Any 2xx; otherwise the auth call fails with 502 EMAIL_SEND_FAILED. Never log data.code or data.url.",
       "oneOf": [
         { "$ref": "#/$defs/email/sign-in-code" },
+        { "$ref": "#/$defs/email/magic-link" },
         { "$ref": "#/$defs/email/verify-email" },
         { "$ref": "#/$defs/email/change-email" },
         { "$ref": "#/$defs/email/delete-account" },
@@ -65,6 +66,25 @@
             "required": ["code", "expiresInMinutes"],
             "properties": {
               "code": { "type": "string", "pattern": "^[0-9]{6}$" },
+              "expiresInMinutes": { "type": "integer" }
+            }
+          }
+        }
+      },
+      "magic-link": {
+        "description": "Since 0.1.4. data.url signs the user in: single use, valid for expiresInMinutes. It is MAGIC_LINK_URL?token=<token> when that is set, else the auth service's /api/auth/magic-link/verify URL.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "to", "data"],
+        "properties": {
+          "type": { "const": "magic-link" },
+          "to": { "type": "string" },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "expiresInMinutes"],
+            "properties": {
+              "url": { "type": "string", "format": "uri" },
               "expiresInMinutes": { "type": "integer" }
             }
           }

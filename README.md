@@ -2,7 +2,7 @@
 
 The auth service for auth-kit apps: Bun + [Better Auth](https://better-auth.com) **1.7.30** (pinned), Postgres, shipped as the Docker image `auth-kit-server:<version>`. One instance per app. It owns the contract every client builds against (`contract/`).
 
-What it does: email-code sign-in, Apple and Google (native ID token and redirect), passkeys, bearer sessions for native apps, 15-minute ES256 JWTs for the app backend, account linking, account deletion with Apple token revoke, and signed HTTP hooks to the app backend (`can-sign-up`, `user-created`, `send-email`).
+What it does: email-code and magic-link sign-in, Apple and Google (native ID token and redirect), passkeys, bearer sessions for native apps, 15-minute ES256 JWTs for the app backend, account linking, account deletion with Apple token revoke, and signed HTTP hooks to the app backend (`can-sign-up`, `user-created`, `send-email`).
 
 ## Install
 
@@ -19,9 +19,9 @@ Requires Bun 1.3.10+ and Docker.
 ### Image and local stack
 
 ```sh
-docker build -t auth-kit-server:0.1.3 .
+docker build -t auth-kit-server:0.1.4 .
 docker compose -p authkit-server up -d --wait
-curl localhost:3100/health    # {"ok":true,"version":"0.1.3"}
+curl localhost:3100/health    # {"ok":true,"version":"0.1.4"}
 ```
 
 `compose.yaml` runs `postgres:17`, `auth` (the image) and `fake-backend`. Host ports come from `AUTH_PORT` (3100), `BACKEND_PORT` (3200) and `PG_PORT` (5434), so several stacks can run side by side with different `-p` project names. `AUTH_KIT_IMAGE` picks the image tag.
@@ -37,11 +37,25 @@ curl localhost:3100/health    # {"ok":true,"version":"0.1.3"}
 | `GET /test/sign-up-checks`         | `can-sign-up` bodies received                                               |
 | `POST /test/reset`                 | clear everything                                                            |
 
-The container runs pending migrations and then serves. `docker run ... auth-kit-server:0.1.3 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
+The container runs pending migrations and then serves. `docker run ... auth-kit-server:0.1.4 migrate` runs migrations only. Set `MIGRATE_ON_START=false` to skip them at start.
 
 ## Configure
 
-All configuration is env. `.env.example` lists every variable with comments. A provider is on only when its variables are set.
+All configuration is env. `.env.example` lists every variable with comments.
+
+**Each app turns on the sign-in methods it wants; nothing is on by default** (since 0.1.4):
+
+| Method     | Turned on by                                         | `GET /api/auth-kit/config` name |
+| ---------- | ---------------------------------------------------- | ------------------------------- |
+| Email code | `EMAIL_OTP_ENABLED=true`                             | `email-otp`                     |
+| Magic link | `MAGIC_LINK_ENABLED=true` (and see `MAGIC_LINK_URL`) | `magic-link`                    |
+| Passkeys   | `PASSKEYS_ENABLED=true`                              | `passkey`                       |
+| Google     | `GOOGLE_CLIENT_IDS` set                              | `google`                        |
+| Apple      | all four `APPLE_*` key variables set                 | `apple`                         |
+
+The switches take `true` or `false`; anything else stops startup. A method that's off has no plugin loaded, so its endpoints answer 404. Startup logs `sign-in methods {enabled:[…]}` and warns when none is on.
+
+Turning a method on later needs no manual database step: startup migrations (`MIGRATE_ON_START`, default on; or run `migrate`) create whatever its plugin needs, such as the `passkey` table. Turning a method off never drops tables or data; turn it back on and existing passkeys work again. Email code and magic link use the shared `verification` table and need no tables of their own.
 
 | Var                                                                      | Default                     | Notes                                                                                                                                                                            |
 | ------------------------------------------------------------------------ | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -62,6 +76,8 @@ All configuration is env. `.env.example` lists every variable with comments. A p
 | `AUTH_HOOKS_URL`, `AUTH_HOOKS_SECRET`                                    |                             | required in production                                                                                                                                                           |
 | `AUTH_HOOKS_TIMEOUT_MS`                                                  | 5000                        |                                                                                                                                                                                  |
 | `EMAIL_TRANSPORT`                                                        | `hook`                      | `console` prints emails (refused in production)                                                                                                                                  |
+| `EMAIL_OTP_ENABLED` / `MAGIC_LINK_ENABLED` / `PASSKEYS_ENABLED`          | `false`                     | per-method switches, see above                                                                                                                                                   |
+| `MAGIC_LINK_URL`                                                         |                             | app page the magic link opens; the server appends `?token=`. Absolute http(s) URL, https in production. Unset: Better Auth's verify URL (web only)                               |
 | `NATIVE_REDIRECT_URLS`                                                   |                             | allowed app links for the native handoff                                                                                                                                         |
 | `RATE_LIMIT_ENABLED`                                                     | `true`                      | per client IP, stored in Postgres                                                                                                                                                |
 | `RATE_LIMIT_WINDOW` / `RATE_LIMIT_MAX`                                   | 60 / 100                    | all endpoints                                                                                                                                                                    |
@@ -150,19 +166,42 @@ A bad code with a redirect that isn't allow-listed answers `400` JSON instead of
 - **`DELETE_ACCOUNT_CONFIRM=email`:** sends a `delete-account` email with a link to `/api/auth/delete-user/callback?token=…` and answers `200 {success:true, message:"Verification email sent"}`. The user is deleted when the link is opened.
 - Apple tokens are revoked first; a revoke failure is logged and doesn't block deletion.
 
+### Config for clients
+
+`GET /api/auth-kit/config` → `{methods: ["email-otp", "magic-link", "passkey", "google", "apple"], version}`, listing only what's on, always in that order. Public, no auth, not rate limited, `Cache-Control: public, max-age=300`. Clients use it to show the right buttons.
+
+### Magic link
+
+`POST /sign-in/magic-link {email, name?, callbackURL?, newUserCallbackURL?, errorCallbackURL?}` → `200 {status:true}`, and the backend gets `send-email` `{type:"magic-link", data:{url, expiresInMinutes:10}}`. The link is single use, lasts 10 minutes, is stored hashed and is never logged. Send and verify share the email-code rate limits (`RATE_LIMIT_EMAIL_*`: `max` sends and `3×max` verify attempts per window and client IP). If the backend can't send the email: `502 EMAIL_SEND_FAILED`.
+
+The user is created when the link is used, not when it's sent: `can-sign-up` is asked then, with `{email, provider:"magic-link"}`. New users start with a verified email. If an existing user's email isn't verified yet, the link proves it. Better Auth marks it verified and first removes the user's linked accounts and sessions, since those were made before anyone proved they owned the mailbox (same as an email code).
+
+**With `MAGIC_LINK_URL` (recommended; web and native).** The email links to `MAGIC_LINK_URL?token=<token>`, say `https://my.fullplate.app/auth/magic-link?token=…`. Make that page a universal/app link. Whichever opens it calls:
+
+`GET /api/auth/magic-link/verify?token=<token>` (no `callbackURL`), by fetch.
+
+- `200 {token, user, session}` with a `set-auth-token` header (native: keep it as the bearer token) and the session cookie (web: send it with `credentials: "include"` from a `TRUSTED_ORIGINS` page).
+- `400 {code:"INVALID_TOKEN"}`: unknown, used or expired.
+- `403 {code:"SIGN_UP_NOT_ALLOWED", message}`: the gate said no.
+- `429`: too many attempts.
+
+Opening the link runs no request on its own, so mail scanners that prefetch links don't use it up (they don't run the page's script). In this mode the email ignores the client's `callbackURL` values; any that are sent must still be allow-listed. The token is the only credential in the URL and is spent on first use; the session token is never in a URL.
+
+**Without `MAGIC_LINK_URL` (web only).** `callbackURL` is required (`400 CALLBACK_URL_REQUIRED`). All three callback URLs must be relative or on `TRUSTED_ORIGINS` (`403`), both when sending and when the link is opened. The email links to `<BETTER_AUTH_URL>/api/auth/magic-link/verify?token=…&callbackURL=…`. Opening it sets the session cookie and redirects to `newUserCallbackURL` (new user) or `callbackURL`. On failure it redirects to `errorCallbackURL` (or `callbackURL`) with `?error=INVALID_TOKEN` or `?error=SIGN_UP_NOT_ALLOWED&error_description=…`. A mail scanner that opens links can use up the token in this mode, which is one more reason to set `MAGIC_LINK_URL`.
+
 ### Email codes
 
 `POST /email-otp/send-verification-otp {email, type:"sign-in"}` → the backend gets `send-email` `{type:"sign-in-code", data:{code, expiresInMinutes:10}}`. Only `type:"sign-in"` is accepted (`400 UNSUPPORTED_OTP_TYPE`). `POST /sign-in/email-otp {email, otp}` signs in, creating the user if new (gate permitting). If the backend can't send the email: `502 EMAIL_SEND_FAILED`.
 
 ### Hooks
 
-Bodies: `contract/hooks.schema.json`. Every call is signed (`X-Auth-Kit-Timestamp`, `X-Auth-Kit-Signature: v1=<hex HMAC-SHA256(secret, "<ts>.<body>")>`) and has an `Idempotency-Key`, reused on the one retry (network error or 5xx). `can-sign-up` runs before any new user is created (email code, Apple, Google) and fails closed; a denial is `403 {code:"SIGN_UP_NOT_ALLOWED", message:<backend's message>}`. Linking a sign-in to an existing user doesn't ask the gate. `user-created` is best effort and doesn't block sign-in.
+Bodies: `contract/hooks.schema.json`. Every call is signed (`X-Auth-Kit-Timestamp`, `X-Auth-Kit-Signature: v1=<hex HMAC-SHA256(secret, "<ts>.<body>")>`) and has an `Idempotency-Key`, reused on the one retry (network error or 5xx). `can-sign-up` runs before any new user is created (email code, magic link, Apple, Google) and fails closed; a denial is `403 {code:"SIGN_UP_NOT_ALLOWED", message:<backend's message>}`. Linking a sign-in to an existing user doesn't ask the gate. `user-created` is best effort and doesn't block sign-in.
 
 ### Account linking
 
 A social sign-in links to an existing user with the same email only when the provider says the email is verified and the local email is verified too. No provider skips this check. To connect an account with a different email (an Apple relay address, say), use `POST /link-social` while signed in.
 
-`GET /list-accounts` lists linked providers. Email-code users have no account row of their own, so a linked provider is often the only entry. `POST /unlink-account {accountId}` (the `id` from `/list-accounts`, not `providerId`; session under a day old, else 403 `SESSION_NOT_FRESH`) may remove it anyway (`allowUnlinkingAll`): the user can always sign in again with an email code (and passkeys). Since 0.1.1; 0.1.0 answered `400 FAILED_TO_UNLINK_LAST_ACCOUNT`.
+`GET /list-accounts` lists linked providers. Email-code users have no account row of their own, so a linked provider is often the only entry. `POST /unlink-account {accountId}` (the `id` from `/list-accounts`, not `providerId`; session under a day old, else 403 `SESSION_NOT_FRESH`) may remove it anyway (`allowUnlinkingAll`): the user can always sign in again by email. That holds only while email code or magic link is on; with both off, removing the last linked provider is refused (`400 FAILED_TO_UNLINK_LAST_ACCOUNT`). Since 0.1.1; 0.1.0 answered `400 FAILED_TO_UNLINK_LAST_ACCOUNT`.
 
 ### Other routes
 

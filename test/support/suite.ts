@@ -162,6 +162,173 @@ export function contractSuite(label: string, getTarget: () => SuiteTarget) {
       });
     });
 
+    test("GET /api/auth-kit/config lists the enabled methods; public, cacheable", async () => {
+      const res = await t.client.get("/api/auth-kit/config");
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+      expect(await res.json()).toEqual({
+        methods: ["email-otp", "magic-link", "passkey", "google"],
+        version: VERSION,
+      });
+    });
+
+    describe("magic link (no MAGIC_LINK_URL: Better Auth's verify URL)", () => {
+      /** Path + query of the emailed link, for calling it on this target. */
+      const linkPath = (url: string) => {
+        const u = new URL(url);
+        return `${u.pathname}${u.search}`;
+      };
+      const send = (email: string, extra: Record<string, unknown> = {}) =>
+        t.client.post("/api/auth/sign-in/magic-link", {
+          email,
+          callbackURL: `${t.trustedOrigin}/home`,
+          ...extra,
+        });
+      const emailedUrl = async (email: string) => {
+        const [mail] = await waitFor(async () => {
+          const m = await t.backend.emails(email);
+          return m.length ? m : undefined;
+        });
+        return { mail, url: String(mail?.data.url) };
+      };
+
+      test("send: the email goes through send-email as type magic-link, 10 minutes", async () => {
+        const email = uniqueEmail("ml");
+        const res = await send(email);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ status: true });
+        const { mail, url } = await emailedUrl(email);
+        expect(mail?.type).toBe("magic-link");
+        expect(mail?.data.expiresInMinutes).toBe(10);
+        expect(
+          hookDef("sendEmailRequest")({ type: mail?.type, to: mail?.to, data: mail?.data }),
+        ).toBe(true);
+        const u = new URL(url);
+        expect(`${u.origin}${u.pathname}`).toBe(`${t.baseUrl}/api/auth/magic-link/verify`);
+        expect(u.searchParams.get("token")).toMatch(/^[A-Za-z]{32}$/);
+        expect(u.searchParams.get("callbackURL")).toBe(`${t.trustedOrigin}/home`);
+      });
+
+      test("web: opening the link sets the session cookie and redirects to callbackURL, once", async () => {
+        const email = uniqueEmail("mlweb");
+        await send(email, { newUserCallbackURL: `${t.trustedOrigin}/welcome` });
+        const { url } = await emailedUrl(email);
+        const res = await t.client.get(linkPath(url));
+        expect(res.status).toBe(302);
+        expect(res.headers.get("location")).toBe(`${t.trustedOrigin}/welcome`);
+        const cookie = cookiesFrom(res, (n) => n.endsWith("session_token"));
+        expect(cookie).not.toBe("");
+        const session = await t.client.get("/api/auth/get-session", { cookie });
+        expect(
+          ((await session.json()) as { user: { email: string; emailVerified: boolean } }).user,
+        ).toMatchObject({
+          email,
+          emailVerified: true,
+        });
+
+        const again = await t.client.get(linkPath(url));
+        expect(again.status).toBe(302);
+        const loc = new URL(String(again.headers.get("location")));
+        expect(`${loc.origin}${loc.pathname}`).toBe(`${t.trustedOrigin}/home`);
+        expect(loc.searchParams.get("error")).toBe("INVALID_TOKEN");
+        expect(cookiesFrom(again, (n) => n.endsWith("session_token"))).toBe("");
+      });
+
+      test("an existing user lands on callbackURL (not newUserCallbackURL)", async () => {
+        const email = uniqueEmail("mlold");
+        await signInWithEmailCode(t.client, t.backend, email);
+        await t.backend.reset();
+        await send(email, { newUserCallbackURL: `${t.trustedOrigin}/welcome` });
+        const { url } = await emailedUrl(email);
+        const res = await t.client.get(linkPath(url));
+        expect(res.headers.get("location")).toBe(`${t.trustedOrigin}/home`);
+      });
+
+      test("fetch (native or web page): no callbackURL gives JSON + set-auth-token; errors are JSON", async () => {
+        const email = uniqueEmail("mlfetch");
+        await send(email);
+        const { url } = await emailedUrl(email);
+        const token = String(new URL(url).searchParams.get("token"));
+        const path = `/api/auth/magic-link/verify?token=${encodeURIComponent(token)}`;
+        const res = await t.client.get(path);
+        expect(res.status).toBe(200);
+        const bearer = res.headers.get("set-auth-token");
+        expect(bearer).toBeTruthy();
+        const body = (await res.json()) as { token: string; user: { email: string } };
+        expect(body.user.email).toBe(email);
+        const session = await t.client.get("/api/auth/get-session", { bearer: String(bearer) });
+        expect(((await session.json()) as { user: { email: string } }).user.email).toBe(email);
+
+        const again = await t.client.get(path);
+        expect(again.status).toBe(400);
+        expect(await again.json()).toMatchObject({ code: "INVALID_TOKEN" });
+        const bogus = await t.client.get("/api/auth/magic-link/verify?token=nope");
+        expect(bogus.status).toBe(400);
+        expect(await bogus.json()).toMatchObject({ code: "INVALID_TOKEN" });
+      });
+
+      test("sign-up gate is asked with {email, provider:'magic-link'} when the link is used", async () => {
+        const email = uniqueEmail("mlgate");
+        await send(email);
+        expect((await t.backend.signUpChecks()).filter((c) => c.email === email)).toEqual([]);
+        const { url } = await emailedUrl(email);
+        await t.client.get(linkPath(url));
+        const mine = (await t.backend.signUpChecks()).filter((c) => c.email === email);
+        expect(mine).toEqual([{ email, provider: "magic-link" }]);
+        expect(hookDef("canSignUpRequest")(mine[0])).toBe(true);
+      });
+
+      test("gate deny: redirect with error=SIGN_UP_NOT_ALLOWED, or 403 JSON over fetch", async () => {
+        await t.backend.deny(true, "We're invite-only for now.");
+        const email = uniqueEmail("mldeny");
+        await send(email, { errorCallbackURL: `${t.trustedOrigin}/sign-in` });
+        const { url } = await emailedUrl(email);
+        const res = await t.client.get(linkPath(url));
+        expect(res.status).toBe(302);
+        const loc = new URL(String(res.headers.get("location")));
+        expect(`${loc.origin}${loc.pathname}`).toBe(`${t.trustedOrigin}/sign-in`);
+        expect(loc.searchParams.get("error")).toBe("SIGN_UP_NOT_ALLOWED");
+        expect(loc.searchParams.get("error_description")).toBe("We're invite-only for now.");
+
+        const email2 = uniqueEmail("mldeny2");
+        await send(email2);
+        const token = new URL((await emailedUrl(email2)).url).searchParams.get("token");
+        const json = await t.client.get(`/api/auth/magic-link/verify?token=${token}`);
+        expect(json.status).toBe(403);
+        expect(await json.json()).toEqual({
+          code: "SIGN_UP_NOT_ALLOWED",
+          message: "We're invite-only for now.",
+        });
+      });
+
+      test("callbackURL is required here and must be allow-listed", async () => {
+        const missing = await t.client.post("/api/auth/sign-in/magic-link", {
+          email: uniqueEmail("mlcb"),
+        });
+        expect(missing.status).toBe(400);
+        expect(await missing.json()).toMatchObject({ code: "CALLBACK_URL_REQUIRED" });
+        for (const key of ["callbackURL", "newUserCallbackURL", "errorCallbackURL"]) {
+          const res = await send(uniqueEmail("mlcb"), { [key]: "https://evil.example/x" });
+          expect(res.status).toBe(403);
+        }
+        // Tampering with the emailed link is refused too.
+        const email = uniqueEmail("mltamper");
+        await send(email);
+        const { url } = await emailedUrl(email);
+        const u = new URL(url);
+        u.searchParams.set("callbackURL", "https://evil.example/x");
+        const res = await t.client.get(linkPath(u.toString()));
+        expect(res.status).toBe(403);
+      });
+
+      test("send-email failure: 502 EMAIL_SEND_FAILED", async () => {
+        await t.backend.failEmail(true);
+        const res = await send(uniqueEmail("mlfail"));
+        expect(res.status).toBe(502);
+        expect(await res.json()).toMatchObject({ code: "EMAIL_SEND_FAILED" });
+      });
+    });
+
     describe("JWT for the backend", () => {
       test("/token is ES256, verifies against /jwks and matches the claims schema", async () => {
         const email = uniqueEmail("jwt");

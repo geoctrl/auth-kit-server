@@ -3,6 +3,7 @@
  * (simulated) proxy that sets X-Forwarded-For, with low limits.
  */
 import { describe, expect, test } from "bun:test";
+import { VERSION } from "../../src/config.ts";
 import {
   AuthClient,
   FakeBackendClient,
@@ -78,6 +79,52 @@ if (!STRICT || !BACKEND) {
       ]);
     });
 
+    test("only the switched-on methods exist: passkeys are off here", async () => {
+      const cfg = await client.get("/api/auth-kit/config");
+      expect(await cfg.json()).toEqual({
+        methods: ["email-otp", "magic-link", "google"],
+        version: VERSION,
+      });
+      const passkey = await client.get("/api/auth/passkey/generate-authenticate-options", {
+        headers: { "x-forwarded-for": realIp() },
+      });
+      expect(passkey.status).toBe(404);
+    });
+
+    test("MAGIC_LINK_URL: the email opens the app page; it verifies over fetch, once", async () => {
+      const headers = { "x-forwarded-for": realIp() };
+      const email = uniqueEmail("mlpage");
+      const sent = await client.post("/api/auth/sign-in/magic-link", { email }, { headers });
+      expect(sent.status).toBe(200);
+      const [mail] = await backend.emails(email);
+      expect(mail?.type).toBe("magic-link");
+      const url = new URL(String(mail?.data.url));
+      expect(`${url.origin}${url.pathname}`).toBe("https://localhost/auth/magic-link");
+      expect([...url.searchParams.keys()]).toEqual(["token"]);
+
+      const verify = () =>
+        client.get(`/api/auth/magic-link/verify?token=${url.searchParams.get("token")}`, {
+          headers,
+        });
+      const res = await verify();
+      expect(res.status).toBe(200);
+      const bearer = String(res.headers.get("set-auth-token"));
+      const session = await client.get("/api/auth/get-session", { bearer, headers });
+      expect(((await session.json()) as { user: { email: string } }).user.email).toBe(email);
+      const again = await verify();
+      expect(again.status).toBe(400);
+      expect(await again.json()).toMatchObject({ code: "INVALID_TOKEN" });
+    });
+
+    test("magic-link sends share the email-code budget per client IP", async () => {
+      const headers = { "x-forwarded-for": `${spoof()}, ${realIp()}` };
+      const send = () =>
+        client.post("/api/auth/sign-in/magic-link", { email: uniqueEmail("mlrl") }, { headers });
+      expect([(await send()).status, (await send()).status, (await send()).status]).toEqual([
+        200, 200, 429,
+      ]);
+    });
+
     test.if(Boolean(PROJECT))(
       "production start-up warns about custom-scheme redirects",
       async () => {
@@ -94,6 +141,9 @@ if (!STRICT || !BACKEND) {
           "NATIVE_REDIRECT_URLS has non-https entries (authkit-dev://auth/callback)",
         );
         expect(out).not.toContain("https://localhost/native/callback)");
+        expect(out).toContain(
+          '"msg":"sign-in methods","enabled":["email-otp","magic-link","google"]',
+        );
       },
     );
   });

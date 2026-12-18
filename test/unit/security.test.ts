@@ -137,6 +137,7 @@ describe("custom-scheme redirects in production", () => {
     DATABASE_URL: "postgres://x",
     AUTH_HOOKS_URL: "https://backend/auth-hooks",
     AUTH_HOOKS_SECRET: "s",
+    EMAIL_OTP_ENABLED: "true",
   };
 
   test("warns about non-https entries", () => {

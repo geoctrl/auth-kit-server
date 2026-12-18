@@ -15,6 +15,10 @@ const config = loadConfig({
   DATABASE_URL: "postgres://unused",
   EMAIL_TRANSPORT: "console",
   GOOGLE_CLIENT_IDS: "google-web",
+  // Every method on, so the contract documents every endpoint.
+  EMAIL_OTP_ENABLED: "true",
+  MAGIC_LINK_ENABLED: "true",
+  PASSKEYS_ENABLED: "true",
 });
 const kit = createAuth({
   config,

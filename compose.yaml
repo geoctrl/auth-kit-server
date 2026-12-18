@@ -19,7 +19,7 @@ services:
       retries: 30
 
   fake-backend:
-    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.3}
+    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.4}
     build: .
     entrypoint: ["bun", "fake-backend/server.ts"]
     command: []
@@ -35,7 +35,7 @@ services:
       retries: 30
 
   auth:
-    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.3}
+    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.4}
     build: .
     depends_on:
       postgres:
@@ -59,6 +59,10 @@ services:
       AUTH_HOOKS_URL: http://fake-backend:3200/auth-hooks
       AUTH_HOOKS_SECRET: dev-hooks-secret-change-me
       EMAIL_TRANSPORT: hook
+      # Every method is off unless turned on; the dev stack turns them all on.
+      EMAIL_OTP_ENABLED: ${EMAIL_OTP_ENABLED:-true}
+      MAGIC_LINK_ENABLED: ${MAGIC_LINK_ENABLED:-true}
+      PASSKEYS_ENABLED: ${PASSKEYS_ENABLED:-true}
       NATIVE_REDIRECT_URLS: ${NATIVE_REDIRECT_URLS:-authkit-dev://auth/callback,https://localhost/native/callback}
       GOOGLE_CLIENT_IDS: ${GOOGLE_CLIENT_IDS:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
@@ -73,7 +77,7 @@ services:
   # limits, to test rate limiting and startup warnings. Not part of the normal dev stack.
   auth-strict:
     profiles: ["strict"]
-    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.3}
+    image: ${AUTH_KIT_IMAGE:-auth-kit-server:0.1.4}
     depends_on:
       auth:
         condition: service_started
@@ -91,6 +95,10 @@ services:
       GOOGLE_CLIENT_IDS: contract-google-web
       GOOGLE_CLIENT_SECRET: contract-google-secret
       CLIENT_IP_HEADER: x-forwarded-for
+      # The app-page magic link mode; passkeys stay off (endpoints 404).
+      EMAIL_OTP_ENABLED: "true"
+      MAGIC_LINK_ENABLED: "true"
+      MAGIC_LINK_URL: https://localhost/auth/magic-link
       RATE_LIMIT_EMAIL_MAX: "2"
       RATE_LIMIT_NATIVE_MAX: "2"
     ports:

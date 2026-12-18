@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { passkey } from "@better-auth/passkey";
 import { type BetterAuthOptions, type BetterAuthPlugin, betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
-import { bearer, emailOTP, jwt, oneTimeToken, openAPI } from "better-auth/plugins";
+import { bearer, emailOTP, jwt, magicLink, oneTimeToken, openAPI } from "better-auth/plugins";
 import { AppleApi, AppleClientSecrets } from "./apple.ts";
 import type { Config } from "./config.ts";
 import {
@@ -12,11 +12,13 @@ import {
   type HookClient,
   type Logger,
 } from "./hooks.ts";
+import { withParam } from "./native.ts";
 import { deferNativeLink } from "./native-link.ts";
 
 export const SIGN_UP_NOT_ALLOWED = "SIGN_UP_NOT_ALLOWED";
 export const EMAIL_SEND_FAILED = "EMAIL_SEND_FAILED";
 export const OTP_EXPIRES_IN_S = 600;
+export const MAGIC_LINK_EXPIRES_IN_S = 600;
 export const CLIENT_IP_HEADER = "x-auth-kit-client-ip";
 
 /** Per-request state the fetch handler reads after Better Auth answers. */
@@ -89,6 +91,52 @@ export function createAuth(deps: AuthDeps) {
     };
   }
 
+  // A method that's off has no plugin, so its endpoints don't exist (404).
+  const methodPlugins: BetterAuthPlugin[] = [];
+  if (config.methods.emailOtp) {
+    methodPlugins.push(
+      emailOTP({
+        expiresIn: OTP_EXPIRES_IN_S,
+        otpLength: 6,
+        storeOTP: "hashed",
+        async sendVerificationOTP({ email, otp, type }) {
+          // Other types are refused up front by the auth-kit plugin's before hook.
+          if (type !== "sign-in") return;
+          await sendEmail("sign-in-code", email, {
+            code: otp,
+            expiresInMinutes: OTP_EXPIRES_IN_S / 60,
+          });
+        },
+      }),
+    );
+  }
+  if (config.methods.magicLink) {
+    methodPlugins.push(
+      magicLink({
+        expiresIn: MAGIC_LINK_EXPIRES_IN_S,
+        storeToken: "hashed",
+        async sendMagicLink({ email, url, token }) {
+          // With MAGIC_LINK_URL the link opens the app's page (a universal/app link), which
+          // verifies the token itself; the client's callbackURL is not used then.
+          const link = config.magicLinkUrl ? withParam(config.magicLinkUrl, "token", token) : url;
+          await sendEmail("magic-link", email, {
+            url: link,
+            expiresInMinutes: MAGIC_LINK_EXPIRES_IN_S / 60,
+          });
+        },
+      }),
+    );
+  }
+  if (config.methods.passkeys) {
+    methodPlugins.push(
+      passkey({
+        rpID: config.passkey.rpId,
+        rpName: config.passkey.rpName,
+        origin: config.passkey.origins,
+      }),
+    );
+  }
+
   const options = {
     appName: "auth-kit",
     baseURL: config.baseUrl,
@@ -109,8 +157,9 @@ export function createAuth(deps: AuthDeps) {
         requireLocalEmailVerified: true,
         allowDifferentEmails: true,
         // Email-code users have no account row, so a linked provider is often the only one.
-        // They can always sign in with a code again (decisions.md, "Unlinking the last provider").
-        allowUnlinkingAll: true,
+        // They can always sign in by email again (decisions.md, "Unlinking the last provider"),
+        // unless the app turned both email methods off.
+        allowUnlinkingAll: config.methods.emailOtp || config.methods.magicLink,
       },
     },
     user: {
@@ -197,6 +246,15 @@ export function createAuth(deps: AuthDeps) {
           window: config.rateLimit.emailWindow,
           max: config.rateLimit.emailMax * 3,
         },
+        // Same budget as the email code: one email per send, three tries per email.
+        "/sign-in/magic-link": {
+          window: config.rateLimit.emailWindow,
+          max: config.rateLimit.emailMax,
+        },
+        "/magic-link/verify": {
+          window: config.rateLimit.emailWindow,
+          max: config.rateLimit.emailMax * 3,
+        },
       },
     },
     advanced: {
@@ -212,24 +270,7 @@ export function createAuth(deps: AuthDeps) {
     },
     telemetry: { enabled: false },
     plugins: [
-      emailOTP({
-        expiresIn: OTP_EXPIRES_IN_S,
-        otpLength: 6,
-        storeOTP: "hashed",
-        async sendVerificationOTP({ email, otp, type }) {
-          // Other types are refused up front by the auth-kit plugin's before hook.
-          if (type !== "sign-in") return;
-          await sendEmail("sign-in-code", email, {
-            code: otp,
-            expiresInMinutes: OTP_EXPIRES_IN_S / 60,
-          });
-        },
-      }),
-      passkey({
-        rpID: config.passkey.rpId,
-        rpName: config.passkey.rpName,
-        origin: config.passkey.origins,
-      }),
+      ...methodPlugins,
       bearer(),
       jwt({
         jwks: { keyPairConfig: { alg: "ES256" } },
@@ -250,6 +291,19 @@ export function createAuth(deps: AuthDeps) {
         id: "auth-kit",
         hooks: {
           before: [
+            {
+              // Without MAGIC_LINK_URL the email opens Better Auth's verify URL, which then
+              // redirects; with no callbackURL that would land on the auth service's root.
+              matcher: (ctx) => ctx.path === "/sign-in/magic-link" && !config.magicLinkUrl,
+              handler: createAuthMiddleware(async (ctx) => {
+                if (!ctx.body?.callbackURL) {
+                  throw new APIError("BAD_REQUEST", {
+                    code: "CALLBACK_URL_REQUIRED",
+                    message: "callbackURL is required when MAGIC_LINK_URL is not set.",
+                  });
+                }
+              }),
+            },
             {
               matcher: (ctx) => ctx.path === "/email-otp/send-verification-otp",
               handler: createAuthMiddleware(async (ctx) => {
