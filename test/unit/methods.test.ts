@@ -49,6 +49,20 @@ describe("method switches (config)", () => {
     expect(() => loadConfig({ ...base, PASSKEYS_ENABLED: "1" })).toThrow(ConfigError);
   });
 
+  test("empty page URLs are unset (compose passes them through as empty strings)", () => {
+    const c = loadConfig({
+      ...base,
+      MAGIC_LINK_URL: "",
+      RESET_PASSWORD_URL: " ",
+      VERIFY_EMAIL_URL: "",
+    });
+    expect([c.magicLinkUrl, c.resetPasswordUrl, c.verifyEmailUrl]).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
   test("MAGIC_LINK_URL must be an absolute http(s) URL without a token, https in production", () => {
     const ok = loadConfig({ ...base, MAGIC_LINK_URL: "https://my.app/auth/magic-link?x=1" });
     expect(ok.magicLinkUrl).toBe("https://my.app/auth/magic-link?x=1");

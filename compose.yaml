@@ -64,6 +64,10 @@ services:
       EMAIL_OTP_ENABLED: ${EMAIL_OTP_ENABLED:-true}
       MAGIC_LINK_ENABLED: ${MAGIC_LINK_ENABLED:-true}
       PASSKEYS_ENABLED: ${PASSKEYS_ENABLED:-true}
+      # App pages the emailed links open (?token= appended). Empty = unset: Better Auth's own URLs.
+      MAGIC_LINK_URL: ${MAGIC_LINK_URL:-}
+      RESET_PASSWORD_URL: ${RESET_PASSWORD_URL:-}
+      VERIFY_EMAIL_URL: ${VERIFY_EMAIL_URL:-}
       NATIVE_REDIRECT_URLS: ${NATIVE_REDIRECT_URLS:-authkit-dev://auth/callback,https://localhost/native/callback}
       GOOGLE_CLIENT_IDS: ${GOOGLE_CLIENT_IDS:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
